@@ -26,6 +26,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
                 name TEXT NOT NULL,
+                UNIQUE(group_id, name COLLATE NOCASE),
                 -- ON DELETE CASCADE automatically deletes child rows when the referenced parent row is deleted
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
             );
