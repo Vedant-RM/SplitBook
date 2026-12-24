@@ -538,17 +538,18 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
 # Calculates each member's total paid, total owed, and net balance for a group (ordered by id ASC).
 # Extracted as a shared helper so both /balances and /settlements reuse the exact same ledger queries
 # without duplicating SQL or risking inconsistent numbers between the two endpoints.
-# Balances are computed dynamically from the expense and split tables instead of stored in a separate
+# Balances are computed dynamically from expenses, splits, and settlements instead of stored in a separate
 # column so they can never drift out of sync with the underlying ledger.
 def calculate_group_balances(conn, group_id: int) -> list[dict]:
-    # Load all group members ordered by id ASC and seed both tracking dicts at 0
-    # so members who haven't paid or split any expense yet are still included.
+    # Load all group members ordered by id ASC and seed tracking dicts at 0
+    # so members who haven't paid, split, or settled anything yet are still included.
     member_rows = conn.execute(
         "SELECT id, name FROM members WHERE group_id = ? ORDER BY id ASC",
         (group_id,),
     ).fetchall()
     total_paid_paise = {row["id"]: 0 for row in member_rows}
     total_owed_paise = {row["id"]: 0 for row in member_rows}
+    settlement_adjustment = {row["id"]: 0 for row in member_rows}
 
     # Aggregate how much each member actually paid in one grouped query on expenses.
     paid_rows = conn.execute(
@@ -577,6 +578,20 @@ def calculate_group_balances(conn, group_id: int) -> list[dict]:
     for row in owed_rows:
         total_owed_paise[row["member_id"]] = row["total_owed"]
 
+    # Apply recorded settlements only to net balance (not total_paid/total_owed) so repayments
+    # reduce debt without inflating the group's expense totals.
+    settlement_rows = conn.execute(
+        """
+        SELECT from_member_id, to_member_id, amount_paise
+        FROM settlements
+        WHERE group_id = ?
+        """,
+        (group_id,),
+    ).fetchall()
+    for row in settlement_rows:
+        settlement_adjustment[row["from_member_id"]] += row["amount_paise"]
+        settlement_adjustment[row["to_member_id"]] -= row["amount_paise"]
+
     # Build the response in id ASC order; positive net_balance_paise means owed money, negative means owes money.
     return [
         {
@@ -584,7 +599,11 @@ def calculate_group_balances(conn, group_id: int) -> list[dict]:
             "member_name": row["name"],
             "total_paid_paise": total_paid_paise[row["id"]],
             "total_owed_paise": total_owed_paise[row["id"]],
-            "net_balance_paise": total_paid_paise[row["id"]] - total_owed_paise[row["id"]],
+            "net_balance_paise": (
+                total_paid_paise[row["id"]]
+                - total_owed_paise[row["id"]]
+                + settlement_adjustment[row["id"]]
+            ),
         }
         for row in member_rows
     ]
@@ -662,3 +681,141 @@ def get_group_settlements(group_id: int, current_user: dict = Depends(get_curren
         conn.close()
 
     return simplify_debts(balances)
+
+
+# Defines and validates the JSON body for recording a repayment between group members.
+# Field(gt=0) ensures every settlement is at least 1 paisa; from_member_id is intentionally omitted
+# because it is derived from the authenticated user's token so nobody can record payments on someone else's behalf.
+class SettlementCreate(BaseModel):
+    to_member_id: int
+    amount_paise: int = Field(gt=0)
+
+
+# Records a repayment from the logged-in user to another group member and notifies the recipient.
+# Deriving from_member_id from the auth token prevents impersonation, and writing both the settlement
+# and notification inside one transaction guarantees the recipient is never left unnotified (or vice versa).
+@app.post("/groups/{group_id}/settlements", status_code=201)
+def record_settlement(
+    group_id: int,
+    payload: SettlementCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        # Look up the caller's own membership row inside this group to set from_member_id securely.
+        sender = conn.execute(
+            "SELECT id, name FROM members WHERE group_id = ? AND user_id = ?",
+            (group_id, current_user["id"]),
+        ).fetchone()
+        from_member_id = sender["id"]
+        from_name = sender["name"]
+
+        # Verify the recipient belongs to this group and the sender is not paying themselves.
+        receiver = conn.execute(
+            "SELECT id, user_id FROM members WHERE id = ? AND group_id = ?",
+            (payload.to_member_id, group_id),
+        ).fetchone()
+        if receiver is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Recipient must be a member of this group",
+            )
+        if payload.to_member_id == from_member_id:
+            raise HTTPException(
+                status_code=400,
+                detail="You cannot record a settlement to yourself",
+            )
+
+        # Insert the settlement and its recipient notification atomically; roll back both if either fails.
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO settlements (group_id, from_member_id, to_member_id, amount_paise)
+                VALUES (?, ?, ?, ?)
+                """,
+                (group_id, from_member_id, payload.to_member_id, payload.amount_paise),
+            )
+            settlement_id = cursor.lastrowid
+
+            receiver_user_id = receiver["user_id"]
+            group_name = conn.execute(
+                "SELECT name FROM groups WHERE id = ?",
+                (group_id,),
+            ).fetchone()["name"]
+
+            message = (
+                f"{from_name} paid you ₹{payload.amount_paise / 100:.2f} "
+                f"in {group_name} to settle up."
+            )
+            conn.execute(
+                """
+                INSERT INTO notifications (user_id, group_id, message, is_read)
+                VALUES (?, ?, ?, 0)
+                """,
+                (receiver_user_id, group_id, message),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+    return {
+        "id": settlement_id,
+        "group_id": group_id,
+        "from_member_id": from_member_id,
+        "to_member_id": payload.to_member_id,
+        "amount_paise": payload.amount_paise,
+    }
+
+
+# Returns all notifications belonging to the logged-in user (newest first).
+# Converts SQLite's UTC CURRENT_TIMESTAMP into IST (UTC+5:30) at read time to match /expenses.
+@app.get("/notifications")
+def list_notifications(current_user: dict = Depends(get_current_user)):
+    conn = database.get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                id,
+                user_id,
+                group_id,
+                message,
+                is_read,
+                datetime(created_at, '+5 hours', '+30 minutes') AS created_at
+            FROM notifications
+            WHERE user_id = ?
+            ORDER BY id DESC
+            """,
+            (current_user["id"],),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [dict(row) for row in rows]
+
+
+# Marks one of the logged-in user's notifications as read (is_read = 1).
+# Scoping the UPDATE by both id and user_id prevents users from modifying someone else's notifications.
+@app.post("/notifications/{notification_id}/read")
+def mark_notification_read(
+    notification_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?",
+            (notification_id, current_user["id"]),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"id": notification_id, "is_read": 1}
