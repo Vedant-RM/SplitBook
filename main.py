@@ -340,15 +340,17 @@ class ExactSplit(BaseModel):
         return rounded
 
 
-# Defines and validates the JSON body for recording a new expense in a group.
-# Restricting split_type with Literal catches invalid modes early, and the validators
-# round amounts to 2 decimal places and trim whitespace so blank descriptions are rejected.
+# Defines and validates the JSON body for recording or updating an expense in a group.
+# Restricting split_type with Literal catches invalid modes early; participant_ids lets equal splits
+# target only a subset of members (defaulting to everyone in the group when omitted or null), and
+# the validators round amounts to 2 decimal places and reject blank descriptions.
 class ExpenseCreate(BaseModel):
     paid_by: int
     amount_rupees: float = Field(gt=0)
     description: str
     split_type: Literal["equal", "exact"]
     splits: Optional[List[ExactSplit]] = None
+    participant_ids: Optional[List[int]] = None
 
     @field_validator("amount_rupees")
     @classmethod
@@ -367,6 +369,97 @@ class ExpenseCreate(BaseModel):
         return cleaned
 
 
+# Validates the payer and computes the per-member split list for an expense in a group.
+# Extracted so POST and PUT share identical validation and rounding/remainder rules without duplicating code.
+def validate_and_build_expense_splits(conn, group_id: int, expense: ExpenseCreate) -> list[dict]:
+    # Fetch group member IDs ordered by id ASC so equal-split remainders go out in a predictable order.
+    member_rows = conn.execute(
+        "SELECT id FROM members WHERE group_id = ? ORDER BY id ASC",
+        (group_id,),
+    ).fetchall()
+    member_ids = [row["id"] for row in member_rows]
+    member_id_set = set(member_ids)
+
+    if expense.paid_by not in member_id_set:
+        raise HTTPException(
+            status_code=400,
+            detail="Payer must be a member of this group",
+        )
+
+    # Build the per-member split list according to the chosen split mode.
+    if expense.split_type == "equal":
+        # When participant_ids is omitted (None), split across all members in the group.
+        # Otherwise validate against empty lists, duplicates (which would double-charge a member),
+        # and outsiders (which would leak/assign debt across groups), then sort ascending so any
+        # extra ₹0.01 remainder always goes to the same lowest-ID participants.
+        if expense.participant_ids is None:
+            selected_ids = member_ids
+        else:
+            if not expense.participant_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="participant_ids must not be empty",
+                )
+            if len(set(expense.participant_ids)) != len(expense.participant_ids):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Duplicate member_id in participant_ids",
+                )
+            if any(mid not in member_id_set for mid in expense.participant_ids):
+                raise HTTPException(
+                    status_code=400,
+                    detail="All participant_ids must belong to this group",
+                )
+            selected_ids = sorted(expense.participant_ids)
+
+        # Convert rupees temporarily to integer paise (round(amount_rupees * 100)) so integer
+        # division (//) and remainder (%) can distribute extra ₹0.01 pieces to the first member(s)
+        # (by ascending id) without floating-point errors, then convert back to rupees (/ 100).
+        total_paise = round(expense.amount_rupees * 100)
+        base_share = total_paise // len(selected_ids)
+        remainder = total_paise % len(selected_ids)
+        return [
+            {
+                "member_id": member_id,
+                "amount_rupees": round((base_share + (1 if index < remainder else 0)) / 100, 2),
+            }
+            for index, member_id in enumerate(selected_ids)
+        ]
+
+    # For exact splits, reject missing/empty lists, duplicate members, outsiders,
+    # and totals that don't match amount_rupees (rounded to 2 decimals) so the ledger stays balanced.
+    if not expense.splits:
+        raise HTTPException(
+            status_code=400,
+            detail="splits must be provided and non-empty for exact split_type",
+        )
+
+    seen_member_ids = set()
+    for split in expense.splits:
+        if split.member_id in seen_member_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="Duplicate member_id in splits",
+            )
+        if split.member_id not in member_id_set:
+            raise HTTPException(
+                status_code=400,
+                detail="All split members must belong to this group",
+            )
+        seen_member_ids.add(split.member_id)
+
+    if round(sum(s.amount_rupees for s in expense.splits), 2) != round(expense.amount_rupees, 2):
+        raise HTTPException(
+            status_code=400,
+            detail="Sum of split amounts must equal amount_rupees",
+        )
+
+    return [
+        {"member_id": s.member_id, "amount_rupees": s.amount_rupees}
+        for s in expense.splits
+    ]
+
+
 # Records an expense along with every member's share and returns HTTP 201 with the saved details.
 # Enforces login (401) and group membership (404/403), then validates payer and split rules before writing anything.
 @app.post("/groups/{group_id}/expenses", status_code=201)
@@ -378,69 +471,7 @@ def create_expense(
     conn = database.get_connection()
     try:
         require_group_member(conn, group_id, current_user["id"])
-
-        # Fetch group member IDs ordered by id ASC so equal-split remainders go out in a predictable order.
-        member_rows = conn.execute(
-            "SELECT id FROM members WHERE group_id = ? ORDER BY id ASC",
-            (group_id,),
-        ).fetchall()
-        member_ids = [row["id"] for row in member_rows]
-        member_id_set = set(member_ids)
-
-        if expense.paid_by not in member_id_set:
-            raise HTTPException(
-                status_code=400,
-                detail="Payer must be a member of this group",
-            )
-
-        # Build the per-member split list according to the chosen split mode.
-        if expense.split_type == "equal":
-            # Convert rupees temporarily to integer paise (round(amount_rupees * 100)) so integer
-            # division (//) and remainder (%) can distribute extra ₹0.01 pieces to the first member(s)
-            # (by ascending id) without floating-point errors, then convert back to rupees (/ 100).
-            total_paise = round(expense.amount_rupees * 100)
-            base_share = total_paise // len(member_ids)
-            remainder = total_paise % len(member_ids)
-            split_rows = [
-                {
-                    "member_id": member_id,
-                    "amount_rupees": round((base_share + (1 if index < remainder else 0)) / 100, 2),
-                }
-                for index, member_id in enumerate(member_ids)
-            ]
-        else:
-            # For exact splits, reject missing/empty lists, duplicate members, outsiders,
-            # and totals that don't match amount_rupees (rounded to 2 decimals) so the ledger stays balanced.
-            if not expense.splits:
-                raise HTTPException(
-                    status_code=400,
-                    detail="splits must be provided and non-empty for exact split_type",
-                )
-
-            seen_member_ids = set()
-            for split in expense.splits:
-                if split.member_id in seen_member_ids:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Duplicate member_id in splits",
-                    )
-                if split.member_id not in member_id_set:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="All split members must belong to this group",
-                    )
-                seen_member_ids.add(split.member_id)
-
-            if round(sum(s.amount_rupees for s in expense.splits), 2) != round(expense.amount_rupees, 2):
-                raise HTTPException(
-                    status_code=400,
-                    detail="Sum of split amounts must equal amount_rupees",
-                )
-
-            split_rows = [
-                {"member_id": s.member_id, "amount_rupees": s.amount_rupees}
-                for s in expense.splits
-            ]
+        split_rows = validate_and_build_expense_splits(conn, group_id, expense)
 
         # Insert the expense and all of its split rows in a single transaction, committing once.
         # If any insert fails, rollback undoes the whole operation so we never end up with
@@ -473,6 +504,104 @@ def create_expense(
         "description": expense.description,
         "splits": split_rows,
     }
+
+
+# Updates an existing expense and replaces its splits in a single transaction.
+# Filtering by both id and group_id prevents a member of one group from editing an expense in another group.
+# Replacing old splits inside one transaction ensures the expense never ends up with missing or stale splits on error.
+@app.put("/groups/{group_id}/expenses/{expense_id}")
+def update_expense(
+    group_id: int,
+    expense_id: int,
+    expense: ExpenseCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        existing = conn.execute(
+            "SELECT id FROM expenses WHERE id = ? AND group_id = ?",
+            (expense_id, group_id),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Expense not found")
+
+        split_rows = validate_and_build_expense_splits(conn, group_id, expense)
+
+        try:
+            conn.execute(
+                """
+                UPDATE expenses
+                SET paid_by = ?, amount_rupees = ?, description = ?
+                WHERE id = ? AND group_id = ?
+                """,
+                (expense.paid_by, expense.amount_rupees, expense.description, expense_id, group_id),
+            )
+            conn.execute(
+                "DELETE FROM expense_splits WHERE expense_id = ?",
+                (expense_id,),
+            )
+            conn.executemany(
+                "INSERT INTO expense_splits (expense_id, member_id, amount_rupees) VALUES (?, ?, ?)",
+                [
+                    (expense_id, split["member_id"], split["amount_rupees"])
+                    for split in split_rows
+                ],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+    return {
+        "id": expense_id,
+        "group_id": group_id,
+        "paid_by": expense.paid_by,
+        "amount_rupees": expense.amount_rupees,
+        "description": expense.description,
+        "splits": split_rows,
+    }
+
+
+# Deletes an expense and its associated splits from a group.
+# Checking both id and group_id ensures callers cannot delete expenses belonging to a different group.
+@app.delete("/groups/{group_id}/expenses/{expense_id}")
+def delete_expense(
+    group_id: int,
+    expense_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        existing = conn.execute(
+            "SELECT id FROM expenses WHERE id = ? AND group_id = ?",
+            (expense_id, group_id),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Expense not found")
+
+        try:
+            conn.execute(
+                "DELETE FROM expense_splits WHERE expense_id = ?",
+                (expense_id,),
+            )
+            conn.execute(
+                "DELETE FROM expenses WHERE id = ? AND group_id = ?",
+                (expense_id, group_id),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+    return {"deleted_expense_id": expense_id}
 
 
 # Lists all expenses for a group (newest first), including the payer's name and each member's split.
@@ -804,6 +933,36 @@ def record_settlement(
         "to_member_id": payload.to_member_id,
         "amount_rupees": payload.amount_rupees,
     }
+
+
+# Deletes a recorded settlement from a group so balances revert as if the repayment never happened.
+# Verifying both id and group_id prevents a member of one group from deleting a settlement in another group.
+@app.delete("/groups/{group_id}/settlements/{settlement_id}")
+def delete_settlement(
+    group_id: int,
+    settlement_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        existing = conn.execute(
+            "SELECT id FROM settlements WHERE id = ? AND group_id = ?",
+            (settlement_id, group_id),
+        ).fetchone()
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Settlement not found")
+
+        conn.execute(
+            "DELETE FROM settlements WHERE id = ? AND group_id = ?",
+            (settlement_id, group_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"deleted_settlement_id": settlement_id}
 
 
 # Returns all notifications belonging to the logged-in user (newest first).
