@@ -326,21 +326,37 @@ def list_members(group_id: int, current_user: dict = Depends(get_current_user)):
 
 
 # Represents a single member's share when an expense uses exact (custom) amounts.
-# Field(gt=0) ensures every split is at least 1 paisa so zero or negative shares are rejected up front.
+# Field(gt=0) and the rounding validator ensure every split is positive and cleanly rounded to 2 decimal places.
 class ExactSplit(BaseModel):
     member_id: int
-    amount_paise: int = Field(gt=0)
+    amount_rupees: float = Field(gt=0)
+
+    @field_validator("amount_rupees")
+    @classmethod
+    def round_amount(cls, value: float) -> float:
+        rounded = round(value, 2)
+        if rounded <= 0:
+            raise ValueError("amount_rupees must be at least 0.01")
+        return rounded
 
 
 # Defines and validates the JSON body for recording a new expense in a group.
-# Restricting split_type with Literal catches invalid modes early, and the validator
-# trims whitespace so blank descriptions are rejected before hitting the database.
+# Restricting split_type with Literal catches invalid modes early, and the validators
+# round amounts to 2 decimal places and trim whitespace so blank descriptions are rejected.
 class ExpenseCreate(BaseModel):
     paid_by: int
-    amount_paise: int = Field(gt=0)
+    amount_rupees: float = Field(gt=0)
     description: str
     split_type: Literal["equal", "exact"]
     splits: Optional[List[ExactSplit]] = None
+
+    @field_validator("amount_rupees")
+    @classmethod
+    def round_amount(cls, value: float) -> float:
+        rounded = round(value, 2)
+        if rounded <= 0:
+            raise ValueError("amount_rupees must be at least 0.01")
+        return rounded
 
     @field_validator("description")
     @classmethod
@@ -379,21 +395,22 @@ def create_expense(
 
         # Build the per-member split list according to the chosen split mode.
         if expense.split_type == "equal":
-            # Integer division (//) gives every member the same whole-paisa base share,
-            # and remainder (%) hands out leftover paise 1 at a time to the first members
-            # (by ascending id) so the splits always add up to the exact expense total.
-            base_share = expense.amount_paise // len(member_ids)
-            remainder = expense.amount_paise % len(member_ids)
+            # Convert rupees temporarily to integer paise (round(amount_rupees * 100)) so integer
+            # division (//) and remainder (%) can distribute extra ₹0.01 pieces to the first member(s)
+            # (by ascending id) without floating-point errors, then convert back to rupees (/ 100).
+            total_paise = round(expense.amount_rupees * 100)
+            base_share = total_paise // len(member_ids)
+            remainder = total_paise % len(member_ids)
             split_rows = [
                 {
                     "member_id": member_id,
-                    "amount_paise": base_share + (1 if index < remainder else 0),
+                    "amount_rupees": round((base_share + (1 if index < remainder else 0)) / 100, 2),
                 }
                 for index, member_id in enumerate(member_ids)
             ]
         else:
             # For exact splits, reject missing/empty lists, duplicate members, outsiders,
-            # and totals that don't match amount_paise so the ledger stays balanced.
+            # and totals that don't match amount_rupees (rounded to 2 decimals) so the ledger stays balanced.
             if not expense.splits:
                 raise HTTPException(
                     status_code=400,
@@ -414,14 +431,14 @@ def create_expense(
                     )
                 seen_member_ids.add(split.member_id)
 
-            if sum(s.amount_paise for s in expense.splits) != expense.amount_paise:
+            if round(sum(s.amount_rupees for s in expense.splits), 2) != round(expense.amount_rupees, 2):
                 raise HTTPException(
                     status_code=400,
-                    detail="Sum of split amounts must equal amount_paise",
+                    detail="Sum of split amounts must equal amount_rupees",
                 )
 
             split_rows = [
-                {"member_id": s.member_id, "amount_paise": s.amount_paise}
+                {"member_id": s.member_id, "amount_rupees": s.amount_rupees}
                 for s in expense.splits
             ]
 
@@ -430,14 +447,14 @@ def create_expense(
         # an expense row missing some or all of its corresponding split rows.
         try:
             cursor = conn.execute(
-                "INSERT INTO expenses (group_id, paid_by, amount_paise, description) VALUES (?, ?, ?, ?)",
-                (group_id, expense.paid_by, expense.amount_paise, expense.description),
+                "INSERT INTO expenses (group_id, paid_by, amount_rupees, description) VALUES (?, ?, ?, ?)",
+                (group_id, expense.paid_by, expense.amount_rupees, expense.description),
             )
             expense_id = cursor.lastrowid
             conn.executemany(
-                "INSERT INTO expense_splits (expense_id, member_id, amount_paise) VALUES (?, ?, ?)",
+                "INSERT INTO expense_splits (expense_id, member_id, amount_rupees) VALUES (?, ?, ?)",
                 [
-                    (expense_id, split["member_id"], split["amount_paise"])
+                    (expense_id, split["member_id"], split["amount_rupees"])
                     for split in split_rows
                 ],
             )
@@ -452,7 +469,7 @@ def create_expense(
         "id": expense_id,
         "group_id": group_id,
         "paid_by": expense.paid_by,
-        "amount_paise": expense.amount_paise,
+        "amount_rupees": expense.amount_rupees,
         "description": expense.description,
         "splits": split_rows,
     }
@@ -475,7 +492,7 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
                 e.group_id,
                 e.paid_by,
                 m.name AS paid_by_name,
-                e.amount_paise,
+                e.amount_rupees,
                 e.description,
                 datetime(e.created_at, '+5 hours', '+30 minutes') AS created_at
             FROM expenses AS e
@@ -497,7 +514,7 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
                 s.expense_id,
                 s.member_id,
                 m.name AS member_name,
-                s.amount_paise
+                s.amount_rupees
             FROM expense_splits AS s
             JOIN expenses AS e ON s.expense_id = e.id
             JOIN members AS m ON s.member_id = m.id
@@ -516,7 +533,7 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
             {
                 "member_id": row["member_id"],
                 "member_name": row["member_name"],
-                "amount_paise": row["amount_paise"],
+                "amount_rupees": round(row["amount_rupees"], 2),
             }
         )
 
@@ -526,7 +543,7 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
             "group_id": row["group_id"],
             "paid_by": row["paid_by"],
             "paid_by_name": row["paid_by_name"],
-            "amount_paise": row["amount_paise"],
+            "amount_rupees": round(row["amount_rupees"], 2),
             "description": row["description"],
             "created_at": row["created_at"],
             "splits": splits_by_expense.get(row["id"], []),
@@ -541,20 +558,20 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
 # Balances are computed dynamically from expenses, splits, and settlements instead of stored in a separate
 # column so they can never drift out of sync with the underlying ledger.
 def calculate_group_balances(conn, group_id: int) -> list[dict]:
-    # Load all group members ordered by id ASC and seed tracking dicts at 0
+    # Load all group members ordered by id ASC and seed tracking dicts at 0.0
     # so members who haven't paid, split, or settled anything yet are still included.
     member_rows = conn.execute(
         "SELECT id, name FROM members WHERE group_id = ? ORDER BY id ASC",
         (group_id,),
     ).fetchall()
-    total_paid_paise = {row["id"]: 0 for row in member_rows}
-    total_owed_paise = {row["id"]: 0 for row in member_rows}
-    settlement_adjustment = {row["id"]: 0 for row in member_rows}
+    total_paid_rupees = {row["id"]: 0.0 for row in member_rows}
+    total_owed_rupees = {row["id"]: 0.0 for row in member_rows}
+    settlement_adjustment = {row["id"]: 0.0 for row in member_rows}
 
     # Aggregate how much each member actually paid in one grouped query on expenses.
     paid_rows = conn.execute(
         """
-        SELECT paid_by, SUM(amount_paise) AS total_paid
+        SELECT paid_by, SUM(amount_rupees) AS total_paid
         FROM expenses
         WHERE group_id = ?
         GROUP BY paid_by
@@ -562,12 +579,12 @@ def calculate_group_balances(conn, group_id: int) -> list[dict]:
         (group_id,),
     ).fetchall()
     for row in paid_rows:
-        total_paid_paise[row["paid_by"]] = row["total_paid"]
+        total_paid_rupees[row["paid_by"]] = round(row["total_paid"], 2)
 
     # Aggregate each member's total share across this group's expenses in one grouped JOIN query.
     owed_rows = conn.execute(
         """
-        SELECT es.member_id, SUM(es.amount_paise) AS total_owed
+        SELECT es.member_id, SUM(es.amount_rupees) AS total_owed
         FROM expense_splits AS es
         JOIN expenses AS e ON es.expense_id = e.id
         WHERE e.group_id = ?
@@ -576,33 +593,39 @@ def calculate_group_balances(conn, group_id: int) -> list[dict]:
         (group_id,),
     ).fetchall()
     for row in owed_rows:
-        total_owed_paise[row["member_id"]] = row["total_owed"]
+        total_owed_rupees[row["member_id"]] = round(row["total_owed"], 2)
 
     # Apply recorded settlements only to net balance (not total_paid/total_owed) so repayments
     # reduce debt without inflating the group's expense totals.
     settlement_rows = conn.execute(
         """
-        SELECT from_member_id, to_member_id, amount_paise
+        SELECT from_member_id, to_member_id, amount_rupees
         FROM settlements
         WHERE group_id = ?
         """,
         (group_id,),
     ).fetchall()
     for row in settlement_rows:
-        settlement_adjustment[row["from_member_id"]] += row["amount_paise"]
-        settlement_adjustment[row["to_member_id"]] -= row["amount_paise"]
+        settlement_adjustment[row["from_member_id"]] = round(
+            settlement_adjustment[row["from_member_id"]] + row["amount_rupees"], 2
+        )
+        settlement_adjustment[row["to_member_id"]] = round(
+            settlement_adjustment[row["to_member_id"]] - row["amount_rupees"], 2
+        )
 
-    # Build the response in id ASC order; positive net_balance_paise means owed money, negative means owes money.
+    # Build the response in id ASC order, rounding all rupee totals to 2 decimal places.
+    # Positive net_balance_rupees means owed money; negative means owes money.
     return [
         {
             "member_id": row["id"],
             "member_name": row["name"],
-            "total_paid_paise": total_paid_paise[row["id"]],
-            "total_owed_paise": total_owed_paise[row["id"]],
-            "net_balance_paise": (
-                total_paid_paise[row["id"]]
-                - total_owed_paise[row["id"]]
-                + settlement_adjustment[row["id"]]
+            "total_paid_rupees": round(total_paid_rupees[row["id"]], 2),
+            "total_owed_rupees": round(total_owed_rupees[row["id"]], 2),
+            "net_balance_rupees": round(
+                total_paid_rupees[row["id"]]
+                - total_owed_rupees[row["id"]]
+                + settlement_adjustment[row["id"]],
+                2,
             ),
         }
         for row in member_rows
@@ -612,28 +635,31 @@ def calculate_group_balances(conn, group_id: int) -> list[dict]:
 # Simplifies a group's net balances into a minimal set of suggested transfers using greedy max-matching.
 # Python's heapq only implements a min-heap (smallest item popped first), so we negate positive magnitudes
 # when pushing to turn both heaps into max-heaps and always match the largest creditor with the largest debtor.
+# Balances with abs(net) < 0.01 are ignored so floating-point dust never creates bogus ₹0.00 transfers.
 def simplify_debts(balances: list[dict]) -> list[dict]:
     creditors = []
     debtors = []
 
     for entry in balances:
-        net = entry["net_balance_paise"]
+        if abs(entry["net_balance_rupees"]) < 0.01:
+            continue
+        net = round(entry["net_balance_rupees"], 2)
         if net > 0:
             heapq.heappush(creditors, (-net, entry["member_id"], entry["member_name"]))
-        elif net < 0:
+        else:
             heapq.heappush(debtors, (-abs(net), entry["member_id"], entry["member_name"]))
 
     transfers = []
 
     # Repeatedly settle the largest remaining credit against the largest remaining debt
-    # until no unsettled pairs remain, pushing back whichever side still has a non-zero balance.
+    # until no unsettled pairs remain, pushing back whichever side still has at least ₹0.01 left.
     while creditors and debtors:
         neg_credit, creditor_id, creditor_name = heapq.heappop(creditors)
         neg_debt, debtor_id, debtor_name = heapq.heappop(debtors)
 
         credit = -neg_credit
         debt = -neg_debt
-        settled = min(credit, debt)
+        settled = round(min(credit, debt), 2)
 
         transfers.append(
             {
@@ -641,15 +667,15 @@ def simplify_debts(balances: list[dict]) -> list[dict]:
                 "from_member_name": debtor_name,
                 "to_member_id": creditor_id,
                 "to_member_name": creditor_name,
-                "amount_paise": settled,
+                "amount_rupees": settled,
             }
         )
 
-        remaining_credit = credit - settled
-        remaining_debt = debt - settled
-        if remaining_credit > 0:
+        remaining_credit = round(credit - settled, 2)
+        remaining_debt = round(debt - settled, 2)
+        if remaining_credit >= 0.01:
             heapq.heappush(creditors, (-remaining_credit, creditor_id, creditor_name))
-        if remaining_debt > 0:
+        if remaining_debt >= 0.01:
             heapq.heappush(debtors, (-remaining_debt, debtor_id, debtor_name))
 
     return transfers
@@ -684,11 +710,19 @@ def get_group_settlements(group_id: int, current_user: dict = Depends(get_curren
 
 
 # Defines and validates the JSON body for recording a repayment between group members.
-# Field(gt=0) ensures every settlement is at least 1 paisa; from_member_id is intentionally omitted
-# because it is derived from the authenticated user's token so nobody can record payments on someone else's behalf.
+# Field(gt=0) and the rounding validator ensure every settlement is at least ₹0.01; from_member_id is
+# omitted because it is derived from the authenticated user's token so nobody can pay as someone else.
 class SettlementCreate(BaseModel):
     to_member_id: int
-    amount_paise: int = Field(gt=0)
+    amount_rupees: float = Field(gt=0)
+
+    @field_validator("amount_rupees")
+    @classmethod
+    def round_amount(cls, value: float) -> float:
+        rounded = round(value, 2)
+        if rounded <= 0:
+            raise ValueError("amount_rupees must be at least 0.01")
+        return rounded
 
 
 # Records a repayment from the logged-in user to another group member and notifies the recipient.
@@ -732,10 +766,10 @@ def record_settlement(
         try:
             cursor = conn.execute(
                 """
-                INSERT INTO settlements (group_id, from_member_id, to_member_id, amount_paise)
+                INSERT INTO settlements (group_id, from_member_id, to_member_id, amount_rupees)
                 VALUES (?, ?, ?, ?)
                 """,
-                (group_id, from_member_id, payload.to_member_id, payload.amount_paise),
+                (group_id, from_member_id, payload.to_member_id, payload.amount_rupees),
             )
             settlement_id = cursor.lastrowid
 
@@ -746,7 +780,7 @@ def record_settlement(
             ).fetchone()["name"]
 
             message = (
-                f"{from_name} paid you ₹{payload.amount_paise / 100:.2f} "
+                f"{from_name} paid you ₹{payload.amount_rupees:.2f} "
                 f"in {group_name} to settle up."
             )
             conn.execute(
@@ -768,7 +802,7 @@ def record_settlement(
         "group_id": group_id,
         "from_member_id": from_member_id,
         "to_member_id": payload.to_member_id,
-        "amount_paise": payload.amount_paise,
+        "amount_rupees": payload.amount_rupees,
     }
 
 

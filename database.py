@@ -59,24 +59,24 @@ def init_db():
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
-            -- Stores individual expenses linked to a group and the member who paid; amounts are stored in paise to avoid floating-point rounding bugs
+            -- Stores individual expenses linked to a group and the member who paid; REAL stores rupee values with decimals (e.g., 133.34)
             CREATE TABLE IF NOT EXISTS expenses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
                 paid_by INTEGER NOT NULL,
-                amount_paise INTEGER NOT NULL,
+                amount_rupees REAL NOT NULL,
                 description TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
                 FOREIGN KEY (paid_by) REFERENCES members(id)
             );
 
-            -- Stores how each expense is divided among members so every participant's share is tracked in paise
+            -- Stores how each expense is divided among members; REAL stores each participant's share in rupees with decimals (e.g., 66.67)
             CREATE TABLE IF NOT EXISTS expense_splits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 expense_id INTEGER NOT NULL,
                 member_id INTEGER NOT NULL,
-                amount_paise INTEGER NOT NULL,
+                amount_rupees REAL NOT NULL,
                 FOREIGN KEY (expense_id) REFERENCES expenses(id) ON DELETE CASCADE,
                 FOREIGN KEY (member_id) REFERENCES members(id)
             );
@@ -88,7 +88,7 @@ def init_db():
                 group_id INTEGER NOT NULL,
                 from_member_id INTEGER NOT NULL,
                 to_member_id INTEGER NOT NULL,
-                amount_paise INTEGER NOT NULL,
+                amount_rupees REAL NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
                 FOREIGN KEY (from_member_id) REFERENCES members(id),
