@@ -352,3 +352,69 @@ def list_expenses(group_id: int):
         }
         for row in expense_rows
     ]
+
+
+# Returns each member's total paid, total owed, and net balance for a group (ordered by id ASC).
+# Balances are computed dynamically from the expense and split tables instead of stored in a separate
+# column so they can never drift out of sync with the underlying ledger.
+@app.get("/groups/{group_id}/balances")
+def get_group_balances(group_id: int):
+    conn = database.get_connection()
+    try:
+        # Verify the group exists before aggregating its expenses and splits.
+        group = conn.execute(
+            "SELECT id FROM groups WHERE id = ?",
+            (group_id,),
+        ).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+
+        # Load all group members ordered by id ASC and seed both tracking dicts at 0
+        # so members who haven't paid or split any expense yet are still included.
+        member_rows = conn.execute(
+            "SELECT id, name FROM members WHERE group_id = ? ORDER BY id ASC",
+            (group_id,),
+        ).fetchall()
+        total_paid_paise = {row["id"]: 0 for row in member_rows}
+        total_owed_paise = {row["id"]: 0 for row in member_rows}
+
+        # Aggregate how much each member actually paid in one grouped query on expenses.
+        paid_rows = conn.execute(
+            """
+            SELECT paid_by, SUM(amount_paise) AS total_paid
+            FROM expenses
+            WHERE group_id = ?
+            GROUP BY paid_by
+            """,
+            (group_id,),
+        ).fetchall()
+        for row in paid_rows:
+            total_paid_paise[row["paid_by"]] = row["total_paid"]
+
+        # Aggregate each member's total share across this group's expenses in one grouped JOIN query.
+        owed_rows = conn.execute(
+            """
+            SELECT es.member_id, SUM(es.amount_paise) AS total_owed
+            FROM expense_splits AS es
+            JOIN expenses AS e ON es.expense_id = e.id
+            WHERE e.group_id = ?
+            GROUP BY es.member_id
+            """,
+            (group_id,),
+        ).fetchall()
+        for row in owed_rows:
+            total_owed_paise[row["member_id"]] = row["total_owed"]
+    finally:
+        conn.close()
+
+    # Build the response in id ASC order; positive net_balance_paise means owed money, negative means owes money.
+    return [
+        {
+            "member_id": row["id"],
+            "member_name": row["name"],
+            "total_paid_paise": total_paid_paise[row["id"]],
+            "total_owed_paise": total_owed_paise[row["id"]],
+            "net_balance_paise": total_paid_paise[row["id"]] - total_owed_paise[row["id"]],
+        }
+        for row in member_rows
+    ]
