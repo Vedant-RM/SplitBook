@@ -5,6 +5,7 @@
 # Import standard library tools, FastAPI framework components, Pydantic validation helpers,
 # and our local database module so the API routes can handle requests and talk to SQLite.
 import heapq
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
@@ -604,18 +605,47 @@ def delete_expense(
     return {"deleted_expense_id": expense_id}
 
 
+# Validates the optional YYYY-MM query parameter used to filter expenses and summaries by month.
+# Using fullmatch with (0[1-9]|1[0-2]) rejects malformed strings like "2026-13", "2026-1", or trailing text.
+def validate_month_param(month: Optional[str]) -> Optional[str]:
+    if month is None:
+        return None
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid month format; expected YYYY-MM",
+        )
+    return month
+
+
 # Lists all expenses for a group (newest first), including the payer's name and each member's split.
 # Enforces login (401) and group membership (404/403) so only members can view a group's expense history.
+# Accepts an optional YYYY-MM month filter evaluated in IST rather than UTC.
 @app.get("/groups/{group_id}/expenses")
-def list_expenses(group_id: int, current_user: dict = Depends(get_current_user)):
+def list_expenses(
+    group_id: int,
+    month: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    validate_month_param(month)
+
     conn = database.get_connection()
     try:
         require_group_member(conn, group_id, current_user["id"])
 
-        # Fetch all expenses for the group along with the payer's name via JOIN, newest first.
+        # Shift created_at to IST (+5h30m) BEFORE applying strftime('%Y-%m', ...) so expenses recorded
+        # late at night or just after midnight in India (between 00:00 and 05:29 IST on the 1st) land
+        # in the correct local calendar month instead of the previous UTC month.
+        month_clause = ""
+        query_params: tuple = (group_id,)
+        if month is not None:
+            month_clause = " AND strftime('%Y-%m', datetime(e.created_at, '+5 hours', '+30 minutes')) = ?"
+            query_params = (group_id, month)
+
+        # Fetch all matching expenses along with the payer's name via JOIN, newest first.
         # SQLite stores CURRENT_TIMESTAMP in UTC by default, so we convert created_at to IST (UTC+5:30) at read time.
         expense_rows = conn.execute(
-            """
+            f"""
             SELECT
                 e.id,
                 e.group_id,
@@ -626,19 +656,19 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
                 datetime(e.created_at, '+5 hours', '+30 minutes') AS created_at
             FROM expenses AS e
             JOIN members AS m ON e.paid_by = m.id
-            WHERE e.group_id = ?
+            WHERE e.group_id = ?{month_clause}
             ORDER BY e.id DESC
             """,
-            (group_id,),
+            query_params,
         ).fetchall()
 
         if not expense_rows:
             return []
 
         # Avoid an N+1 query: instead of running one SELECT per expense in a loop (which gets slow
-        # as a group grows), fetch every split for this group's expenses in a single query.
+        # as a group grows), fetch every split for the matching expenses in a single query.
         split_rows = conn.execute(
-            """
+            f"""
             SELECT
                 s.expense_id,
                 s.member_id,
@@ -647,10 +677,10 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
             FROM expense_splits AS s
             JOIN expenses AS e ON s.expense_id = e.id
             JOIN members AS m ON s.member_id = m.id
-            WHERE e.group_id = ?
+            WHERE e.group_id = ?{month_clause}
             ORDER BY s.id ASC
             """,
-            (group_id,),
+            query_params,
         ).fetchall()
     finally:
         conn.close()
@@ -679,6 +709,69 @@ def list_expenses(group_id: int, current_user: dict = Depends(get_current_user))
         }
         for row in expense_rows
     ]
+
+
+# Returns spending totals for a group and for the logged-in member, optionally filtered to one IST month.
+# Settlements are intentionally excluded from total_group_spend_rupees because repaying an existing debt
+# moves money between members without creating new spending — counting them would double-count expenses.
+@app.get("/groups/{group_id}/summary")
+def get_group_summary(
+    group_id: int,
+    month: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+):
+    validate_month_param(month)
+
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        your_member_id = conn.execute(
+            "SELECT id FROM members WHERE group_id = ? AND user_id = ?",
+            (group_id, current_user["id"]),
+        ).fetchone()["id"]
+
+        # Shift created_at to IST before extracting YYYY-MM so the summary matches /expenses for the same month.
+        month_clause = ""
+        expense_params: tuple = (your_member_id, group_id)
+        share_params: tuple = (group_id, your_member_id)
+        if month is not None:
+            month_clause = " AND strftime('%Y-%m', datetime(e.created_at, '+5 hours', '+30 minutes')) = ?"
+            expense_params = (your_member_id, group_id, month)
+            share_params = (group_id, your_member_id, month)
+
+        expense_summary = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS expense_count,
+                COALESCE(SUM(e.amount_rupees), 0) AS total_group_spend_rupees,
+                COALESCE(SUM(CASE WHEN e.paid_by = ? THEN e.amount_rupees ELSE 0 END), 0) AS your_total_paid_rupees
+            FROM expenses AS e
+            WHERE e.group_id = ?{month_clause}
+            """,
+            expense_params,
+        ).fetchone()
+
+        share_summary = conn.execute(
+            f"""
+            SELECT COALESCE(SUM(es.amount_rupees), 0) AS your_total_share_rupees
+            FROM expense_splits AS es
+            JOIN expenses AS e ON es.expense_id = e.id
+            WHERE e.group_id = ? AND es.member_id = ?{month_clause}
+            """,
+            share_params,
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return {
+        "group_id": group_id,
+        "month": month,
+        "expense_count": expense_summary["expense_count"],
+        "total_group_spend_rupees": round(expense_summary["total_group_spend_rupees"], 2),
+        "your_total_paid_rupees": round(expense_summary["your_total_paid_rupees"], 2),
+        "your_total_share_rupees": round(share_summary["your_total_share_rupees"], 2),
+    }
 
 
 # Calculates each member's total paid, total owed, and net balance for a group (ordered by id ASC).
