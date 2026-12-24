@@ -4,6 +4,7 @@
 
 # Import standard library tools, FastAPI framework components, Pydantic validation helpers,
 # and our local database module so the API routes can handle requests and talk to SQLite.
+import heapq
 import sqlite3
 from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
@@ -354,58 +355,47 @@ def list_expenses(group_id: int):
     ]
 
 
-# Returns each member's total paid, total owed, and net balance for a group (ordered by id ASC).
+# Calculates each member's total paid, total owed, and net balance for a group (ordered by id ASC).
+# Extracted as a shared helper so both /balances and /settlements reuse the exact same ledger queries
+# without duplicating SQL or risking inconsistent numbers between the two endpoints.
 # Balances are computed dynamically from the expense and split tables instead of stored in a separate
 # column so they can never drift out of sync with the underlying ledger.
-@app.get("/groups/{group_id}/balances")
-def get_group_balances(group_id: int):
-    conn = database.get_connection()
-    try:
-        # Verify the group exists before aggregating its expenses and splits.
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+def calculate_group_balances(conn, group_id: int) -> list[dict]:
+    # Load all group members ordered by id ASC and seed both tracking dicts at 0
+    # so members who haven't paid or split any expense yet are still included.
+    member_rows = conn.execute(
+        "SELECT id, name FROM members WHERE group_id = ? ORDER BY id ASC",
+        (group_id,),
+    ).fetchall()
+    total_paid_paise = {row["id"]: 0 for row in member_rows}
+    total_owed_paise = {row["id"]: 0 for row in member_rows}
 
-        # Load all group members ordered by id ASC and seed both tracking dicts at 0
-        # so members who haven't paid or split any expense yet are still included.
-        member_rows = conn.execute(
-            "SELECT id, name FROM members WHERE group_id = ? ORDER BY id ASC",
-            (group_id,),
-        ).fetchall()
-        total_paid_paise = {row["id"]: 0 for row in member_rows}
-        total_owed_paise = {row["id"]: 0 for row in member_rows}
+    # Aggregate how much each member actually paid in one grouped query on expenses.
+    paid_rows = conn.execute(
+        """
+        SELECT paid_by, SUM(amount_paise) AS total_paid
+        FROM expenses
+        WHERE group_id = ?
+        GROUP BY paid_by
+        """,
+        (group_id,),
+    ).fetchall()
+    for row in paid_rows:
+        total_paid_paise[row["paid_by"]] = row["total_paid"]
 
-        # Aggregate how much each member actually paid in one grouped query on expenses.
-        paid_rows = conn.execute(
-            """
-            SELECT paid_by, SUM(amount_paise) AS total_paid
-            FROM expenses
-            WHERE group_id = ?
-            GROUP BY paid_by
-            """,
-            (group_id,),
-        ).fetchall()
-        for row in paid_rows:
-            total_paid_paise[row["paid_by"]] = row["total_paid"]
-
-        # Aggregate each member's total share across this group's expenses in one grouped JOIN query.
-        owed_rows = conn.execute(
-            """
-            SELECT es.member_id, SUM(es.amount_paise) AS total_owed
-            FROM expense_splits AS es
-            JOIN expenses AS e ON es.expense_id = e.id
-            WHERE e.group_id = ?
-            GROUP BY es.member_id
-            """,
-            (group_id,),
-        ).fetchall()
-        for row in owed_rows:
-            total_owed_paise[row["member_id"]] = row["total_owed"]
-    finally:
-        conn.close()
+    # Aggregate each member's total share across this group's expenses in one grouped JOIN query.
+    owed_rows = conn.execute(
+        """
+        SELECT es.member_id, SUM(es.amount_paise) AS total_owed
+        FROM expense_splits AS es
+        JOIN expenses AS e ON es.expense_id = e.id
+        WHERE e.group_id = ?
+        GROUP BY es.member_id
+        """,
+        (group_id,),
+    ).fetchall()
+    for row in owed_rows:
+        total_owed_paise[row["member_id"]] = row["total_owed"]
 
     # Build the response in id ASC order; positive net_balance_paise means owed money, negative means owes money.
     return [
@@ -418,3 +408,89 @@ def get_group_balances(group_id: int):
         }
         for row in member_rows
     ]
+
+
+# Simplifies a group's net balances into a minimal set of suggested transfers using greedy max-matching.
+# Python's heapq only implements a min-heap (smallest item popped first), so we negate positive magnitudes
+# when pushing to turn both heaps into max-heaps and always match the largest creditor with the largest debtor.
+def simplify_debts(balances: list[dict]) -> list[dict]:
+    creditors = []
+    debtors = []
+
+    for entry in balances:
+        net = entry["net_balance_paise"]
+        if net > 0:
+            heapq.heappush(creditors, (-net, entry["member_id"], entry["member_name"]))
+        elif net < 0:
+            heapq.heappush(debtors, (-abs(net), entry["member_id"], entry["member_name"]))
+
+    transfers = []
+
+    # Repeatedly settle the largest remaining credit against the largest remaining debt
+    # until no unsettled pairs remain, pushing back whichever side still has a non-zero balance.
+    while creditors and debtors:
+        neg_credit, creditor_id, creditor_name = heapq.heappop(creditors)
+        neg_debt, debtor_id, debtor_name = heapq.heappop(debtors)
+
+        credit = -neg_credit
+        debt = -neg_debt
+        settled = min(credit, debt)
+
+        transfers.append(
+            {
+                "from_member_id": debtor_id,
+                "from_member_name": debtor_name,
+                "to_member_id": creditor_id,
+                "to_member_name": creditor_name,
+                "amount_paise": settled,
+            }
+        )
+
+        remaining_credit = credit - settled
+        remaining_debt = debt - settled
+        if remaining_credit > 0:
+            heapq.heappush(creditors, (-remaining_credit, creditor_id, creditor_name))
+        if remaining_debt > 0:
+            heapq.heappush(debtors, (-remaining_debt, debtor_id, debtor_name))
+
+    return transfers
+
+
+# Returns each member's total paid, total owed, and net balance for a group (ordered by id ASC).
+# Verifies the group exists (404) and delegates the SQL aggregation to calculate_group_balances.
+@app.get("/groups/{group_id}/balances")
+def get_group_balances(group_id: int):
+    conn = database.get_connection()
+    try:
+        # Verify the group exists before aggregating its expenses and splits.
+        group = conn.execute(
+            "SELECT id FROM groups WHERE id = ?",
+            (group_id,),
+        ).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+
+        return calculate_group_balances(conn, group_id)
+    finally:
+        conn.close()
+
+
+# Returns suggested settlement transfers that bring every member's balance back to zero.
+# Verifies the group exists (404), reuses calculate_group_balances, and simplifies the result with heaps.
+@app.get("/groups/{group_id}/settlements")
+def get_group_settlements(group_id: int):
+    conn = database.get_connection()
+    try:
+        # Verify the group exists before computing balances and settlement transfers.
+        group = conn.execute(
+            "SELECT id FROM groups WHERE id = ?",
+            (group_id,),
+        ).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+
+        balances = calculate_group_balances(conn, group_id)
+    finally:
+        conn.close()
+
+    return simplify_debts(balances)
