@@ -1,8 +1,16 @@
+# This file handles all setup and connection logic for the SQLite database.
+# It gives the rest of the app a helper to open properly configured connections
+# and creates the tables needed to track groups, members, expenses, and splits.
+
+# Import Python's built-in SQLite library and define the database file path
+# in one place so every connection points to the same file.
 import sqlite3
 
 DB_NAME = 'expenses.db'
 
 
+# Opens and configures a new SQLite connection for each operation.
+# Foreign key enforcement is enabled per connection because SQLite turns it off by default.
 def get_connection():
     conn = sqlite3.connect(DB_NAME)
     # row_factory lets us access query results by column name (like a dict) instead of numeric index
@@ -11,17 +19,22 @@ def get_connection():
     return conn
 
 
+# Creates all database tables if they do not already exist and commits the schema.
+# Using try/finally guarantees the connection is closed even if an error occurs,
+# and IF NOT EXISTS lets this run safely every time the app starts.
 def init_db():
     conn = get_connection()
     try:
         conn.executescript(
             """
+            -- Stores expense-splitting groups; id auto-increments and created_at records when the group was made
             CREATE TABLE IF NOT EXISTS groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
+            -- Stores people belonging to each group; COLLATE NOCASE prevents duplicate names that only differ in capitalization
             CREATE TABLE IF NOT EXISTS members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
@@ -31,6 +44,7 @@ def init_db():
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
             );
 
+            -- Stores individual expenses linked to a group and the member who paid; amounts are stored in paise to avoid floating-point rounding bugs
             CREATE TABLE IF NOT EXISTS expenses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
@@ -42,6 +56,7 @@ def init_db():
                 FOREIGN KEY (paid_by) REFERENCES members(id)
             );
 
+            -- Stores how each expense is divided among members so every participant's share is tracked in paise
             CREATE TABLE IF NOT EXISTS expense_splits (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 expense_id INTEGER NOT NULL,

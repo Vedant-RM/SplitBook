@@ -1,21 +1,32 @@
+# This file defines the FastAPI web server and all HTTP endpoints for the expense splitter.
+# It initializes the database on startup, validates incoming request bodies, and translates
+# between JSON API requests and SQLite queries using helpers from database.py.
+
+# Import standard library tools, FastAPI framework components, Pydantic validation helpers,
+# and our local database module so the API routes can handle requests and talk to SQLite.
 import sqlite3
 from contextlib import asynccontextmanager
+from typing import List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 import database
 
 
+# Runs startup logic when the server boots and handles teardown when it shuts down.
+# Calling init_db() before yield ensures the required tables exist before any request is handled.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_db()
     yield
 
 
+# Create the FastAPI application and attach the lifespan hook so startup runs automatically.
 app = FastAPI(lifespan=lifespan)
 
 
+# Defines and cleans the JSON body for creating a group, stripping whitespace so blank names are rejected.
 # Pydantic validates incoming JSON payloads (types and constraints) before the route runs
 class GroupCreate(BaseModel):
     name: str
@@ -29,6 +40,8 @@ class GroupCreate(BaseModel):
         return cleaned
 
 
+# Creates a new group, inserts it into SQLite, and returns HTTP 201 with the generated id.
+# Using try/finally ensures the database connection closes even if the query fails.
 @app.post("/groups", status_code=201)
 def create_group(group: GroupCreate):
     conn = database.get_connection()
@@ -45,6 +58,8 @@ def create_group(group: GroupCreate):
     return {"id": new_id, "name": group.name}
 
 
+# Fetches all groups from the database and converts each sqlite3.Row into a plain dict
+# so FastAPI can serialize the list directly into a JSON response.
 @app.get("/groups")
 def list_groups():
     conn = database.get_connection()
@@ -55,6 +70,8 @@ def list_groups():
     return [dict(row) for row in rows]
 
 
+# Defines and validates the JSON body for adding a member to a group.
+# Like GroupCreate, it trims surrounding whitespace and rejects empty or whitespace-only names.
 class MemberCreate(BaseModel):
     name: str
 
@@ -67,6 +84,8 @@ class MemberCreate(BaseModel):
         return cleaned
 
 
+# Adds a new member to an existing group and returns HTTP 201 with the created record.
+# It checks that the group exists first (404) and catches duplicate-name violations as HTTP 409.
 @app.post("/groups/{group_id}/members", status_code=201)
 def add_member(group_id: int, member: MemberCreate):
     conn = database.get_connection()
@@ -95,6 +114,8 @@ def add_member(group_id: int, member: MemberCreate):
     return {"id": new_id, "group_id": group_id, "name": member.name}
 
 
+# Lists all members belonging to the specified group as JSON-friendly dicts.
+# It verifies the group exists first so callers get a clear 404 instead of an empty list for bad IDs.
 @app.get("/groups/{group_id}/members")
 def list_members(group_id: int):
     conn = database.get_connection()
@@ -107,9 +128,144 @@ def list_members(group_id: int):
             raise HTTPException(status_code=404, detail="Group not found")
 
         rows = conn.execute(
-            "SELECT id, group_id, name FROM members WHERE group_id = ?",
+            "SELECT id, group_id, name FROM members WHERE group_id = ? ORDER BY id ASC",
             (group_id,),
         ).fetchall()
     finally:
         conn.close()
     return [dict(row) for row in rows]
+
+
+# Represents a single member's share when an expense uses exact (custom) amounts.
+# Field(gt=0) ensures every split is at least 1 paisa so zero or negative shares are rejected up front.
+class ExactSplit(BaseModel):
+    member_id: int
+    amount_paise: int = Field(gt=0)
+
+
+# Defines and validates the JSON body for recording a new expense in a group.
+# Restricting split_type with Literal catches invalid modes early, and the validator
+# trims whitespace so blank descriptions are rejected before hitting the database.
+class ExpenseCreate(BaseModel):
+    paid_by: int
+    amount_paise: int = Field(gt=0)
+    description: str
+    split_type: Literal["equal", "exact"]
+    splits: Optional[List[ExactSplit]] = None
+
+    @field_validator("description")
+    @classmethod
+    def description_must_not_be_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("description must not be empty")
+        return cleaned
+
+
+# Records an expense along with every member's share and returns HTTP 201 with the saved details.
+# Validates the group, payer, and split rules before writing anything so invalid requests never leave partial data.
+@app.post("/groups/{group_id}/expenses", status_code=201)
+def create_expense(group_id: int, expense: ExpenseCreate):
+    conn = database.get_connection()
+    try:
+        # Ensure the target group exists before looking up its members or inserting an expense.
+        group = conn.execute(
+            "SELECT id FROM groups WHERE id = ?",
+            (group_id,),
+        ).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+
+        # Fetch group member IDs ordered by id ASC so equal-split remainders go out in a predictable order.
+        member_rows = conn.execute(
+            "SELECT id FROM members WHERE group_id = ? ORDER BY id ASC",
+            (group_id,),
+        ).fetchall()
+        member_ids = [row["id"] for row in member_rows]
+        member_id_set = set(member_ids)
+
+        if expense.paid_by not in member_id_set:
+            raise HTTPException(
+                status_code=400,
+                detail="Payer must be a member of this group",
+            )
+
+        # Build the per-member split list according to the chosen split mode.
+        if expense.split_type == "equal":
+            # Integer division (//) gives every member the same whole-paisa base share,
+            # and remainder (%) hands out leftover paise 1 at a time to the first members
+            # (by ascending id) so the splits always add up to the exact expense total.
+            base_share = expense.amount_paise // len(member_ids)
+            remainder = expense.amount_paise % len(member_ids)
+            split_rows = [
+                {
+                    "member_id": member_id,
+                    "amount_paise": base_share + (1 if index < remainder else 0),
+                }
+                for index, member_id in enumerate(member_ids)
+            ]
+        else:
+            # For exact splits, reject missing/empty lists, duplicate members, outsiders,
+            # and totals that don't match amount_paise so the ledger stays balanced.
+            if not expense.splits:
+                raise HTTPException(
+                    status_code=400,
+                    detail="splits must be provided and non-empty for exact split_type",
+                )
+
+            seen_member_ids = set()
+            for split in expense.splits:
+                if split.member_id in seen_member_ids:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Duplicate member_id in splits",
+                    )
+                if split.member_id not in member_id_set:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="All split members must belong to this group",
+                    )
+                seen_member_ids.add(split.member_id)
+
+            if sum(s.amount_paise for s in expense.splits) != expense.amount_paise:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Sum of split amounts must equal amount_paise",
+                )
+
+            split_rows = [
+                {"member_id": s.member_id, "amount_paise": s.amount_paise}
+                for s in expense.splits
+            ]
+
+        # Insert the expense and all of its split rows in a single transaction, committing once.
+        # If any insert fails, rollback undoes the whole operation so we never end up with
+        # an expense row missing some or all of its corresponding split rows.
+        try:
+            cursor = conn.execute(
+                "INSERT INTO expenses (group_id, paid_by, amount_paise, description) VALUES (?, ?, ?, ?)",
+                (group_id, expense.paid_by, expense.amount_paise, expense.description),
+            )
+            expense_id = cursor.lastrowid
+            conn.executemany(
+                "INSERT INTO expense_splits (expense_id, member_id, amount_paise) VALUES (?, ?, ?)",
+                [
+                    (expense_id, split["member_id"], split["amount_paise"])
+                    for split in split_rows
+                ],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
+
+    return {
+        "id": expense_id,
+        "group_id": group_id,
+        "paid_by": expense.paid_by,
+        "amount_paise": expense.amount_paise,
+        "description": expense.description,
+        "splits": split_rows,
+    }
