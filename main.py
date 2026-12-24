@@ -269,3 +269,86 @@ def create_expense(group_id: int, expense: ExpenseCreate):
         "description": expense.description,
         "splits": split_rows,
     }
+
+
+# Lists all expenses for a group (newest first), including the payer's name and each member's split.
+# Returns 404 if the group does not exist so bad group IDs don't masquerade as empty histories.
+@app.get("/groups/{group_id}/expenses")
+def list_expenses(group_id: int):
+    conn = database.get_connection()
+    try:
+        # Confirm the group exists before running expense and split queries.
+        group = conn.execute(
+            "SELECT id FROM groups WHERE id = ?",
+            (group_id,),
+        ).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Group not found")
+
+        # Fetch all expenses for the group along with the payer's name via JOIN, newest first.
+        # SQLite stores CURRENT_TIMESTAMP in UTC by default, so we convert created_at to IST (UTC+5:30) at read time.
+        expense_rows = conn.execute(
+            """
+            SELECT
+                e.id,
+                e.group_id,
+                e.paid_by,
+                m.name AS paid_by_name,
+                e.amount_paise,
+                e.description,
+                datetime(e.created_at, '+5 hours', '+30 minutes') AS created_at
+            FROM expenses AS e
+            JOIN members AS m ON e.paid_by = m.id
+            WHERE e.group_id = ?
+            ORDER BY e.id DESC
+            """,
+            (group_id,),
+        ).fetchall()
+
+        if not expense_rows:
+            return []
+
+        # Avoid an N+1 query: instead of running one SELECT per expense in a loop (which gets slow
+        # as a group grows), fetch every split for this group's expenses in a single query.
+        split_rows = conn.execute(
+            """
+            SELECT
+                s.expense_id,
+                s.member_id,
+                m.name AS member_name,
+                s.amount_paise
+            FROM expense_splits AS s
+            JOIN expenses AS e ON s.expense_id = e.id
+            JOIN members AS m ON s.member_id = m.id
+            WHERE e.group_id = ?
+            ORDER BY s.id ASC
+            """,
+            (group_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Group splits by expense_id in memory so each expense can attach its splits in O(1) lookup time.
+    splits_by_expense = {}
+    for row in split_rows:
+        splits_by_expense.setdefault(row["expense_id"], []).append(
+            {
+                "member_id": row["member_id"],
+                "member_name": row["member_name"],
+                "amount_paise": row["amount_paise"],
+            }
+        )
+
+    return [
+        {
+            "id": row["id"],
+            "group_id": row["group_id"],
+            "paid_by": row["paid_by"],
+            "paid_by_name": row["paid_by_name"],
+            "amount_paise": row["amount_paise"],
+            "description": row["description"],
+            "created_at": row["created_at"],
+            "splits": splits_by_expense.get(row["id"], []),
+        }
+        for row in expense_rows
+    ]
