@@ -285,62 +285,36 @@ def list_groups(current_user: dict = Depends(get_current_user)):
     return [dict(row) for row in rows]
 
 
-# Defines and validates the JSON body for adding a member to a group.
-# Like GroupCreate, it trims surrounding whitespace and rejects empty or whitespace-only names.
-class MemberCreate(BaseModel):
-    name: str
+# Checks that the requested group exists and that the logged-in user belongs to it.
+# Status codes convey distinct failures: 401 (from get_current_user) means missing/invalid login,
+# 404 means the group itself does not exist, and 403 means you are logged in but lack permission.
+# Calling this helper on every /groups/{group_id}/... route stops users from reading or modifying other groups' data.
+def require_group_member(conn, group_id: int, user_id: int) -> None:
+    group = conn.execute(
+        "SELECT id FROM groups WHERE id = ?",
+        (group_id,),
+    ).fetchone()
+    if group is None:
+        raise HTTPException(status_code=404, detail="Group not found")
 
-    @field_validator("name")
-    @classmethod
-    def name_must_not_be_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("name must not be empty")
-        return cleaned
-
-
-# Adds a new member to an existing group and returns HTTP 201 with the created record.
-# It checks that the group exists first (404) and catches duplicate-name violations as HTTP 409.
-@app.post("/groups/{group_id}/members", status_code=201)
-def add_member(group_id: int, member: MemberCreate):
-    conn = database.get_connection()
-    try:
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
-
-        try:
-            cursor = conn.execute(
-                "INSERT INTO members (group_id, name) VALUES (?, ?)",
-                (group_id, member.name),
-            )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            raise HTTPException(
-                status_code=409,
-                detail="Member already exists in this group",
-            )
-        new_id = cursor.lastrowid
-    finally:
-        conn.close()
-    return {"id": new_id, "group_id": group_id, "name": member.name}
+    membership = conn.execute(
+        "SELECT id FROM members WHERE group_id = ? AND user_id = ?",
+        (group_id, user_id),
+    ).fetchone()
+    if membership is None:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not a member of this group",
+        )
 
 
 # Lists all members belonging to the specified group as JSON-friendly dicts.
-# It verifies the group exists first so callers get a clear 404 instead of an empty list for bad IDs.
+# Requires login (401) and group membership (404/403) before returning member details.
 @app.get("/groups/{group_id}/members")
-def list_members(group_id: int):
+def list_members(group_id: int, current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+        require_group_member(conn, group_id, current_user["id"])
 
         rows = conn.execute(
             "SELECT id, group_id, name FROM members WHERE group_id = ? ORDER BY id ASC",
@@ -378,18 +352,16 @@ class ExpenseCreate(BaseModel):
 
 
 # Records an expense along with every member's share and returns HTTP 201 with the saved details.
-# Validates the group, payer, and split rules before writing anything so invalid requests never leave partial data.
+# Enforces login (401) and group membership (404/403), then validates payer and split rules before writing anything.
 @app.post("/groups/{group_id}/expenses", status_code=201)
-def create_expense(group_id: int, expense: ExpenseCreate):
+def create_expense(
+    group_id: int,
+    expense: ExpenseCreate,
+    current_user: dict = Depends(get_current_user),
+):
     conn = database.get_connection()
     try:
-        # Ensure the target group exists before looking up its members or inserting an expense.
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+        require_group_member(conn, group_id, current_user["id"])
 
         # Fetch group member IDs ordered by id ASC so equal-split remainders go out in a predictable order.
         member_rows = conn.execute(
@@ -487,18 +459,12 @@ def create_expense(group_id: int, expense: ExpenseCreate):
 
 
 # Lists all expenses for a group (newest first), including the payer's name and each member's split.
-# Returns 404 if the group does not exist so bad group IDs don't masquerade as empty histories.
+# Enforces login (401) and group membership (404/403) so only members can view a group's expense history.
 @app.get("/groups/{group_id}/expenses")
-def list_expenses(group_id: int):
+def list_expenses(group_id: int, current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
-        # Confirm the group exists before running expense and split queries.
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+        require_group_member(conn, group_id, current_user["id"])
 
         # Fetch all expenses for the group along with the payer's name via JOIN, newest first.
         # SQLite stores CURRENT_TIMESTAMP in UTC by default, so we convert created_at to IST (UTC+5:30) at read time.
@@ -671,18 +637,12 @@ def simplify_debts(balances: list[dict]) -> list[dict]:
 
 
 # Returns each member's total paid, total owed, and net balance for a group (ordered by id ASC).
-# Verifies the group exists (404) and delegates the SQL aggregation to calculate_group_balances.
+# Enforces login (401) and group membership (404/403), then delegates SQL aggregation to calculate_group_balances.
 @app.get("/groups/{group_id}/balances")
-def get_group_balances(group_id: int):
+def get_group_balances(group_id: int, current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
-        # Verify the group exists before aggregating its expenses and splits.
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+        require_group_member(conn, group_id, current_user["id"])
 
         return calculate_group_balances(conn, group_id)
     finally:
@@ -690,18 +650,12 @@ def get_group_balances(group_id: int):
 
 
 # Returns suggested settlement transfers that bring every member's balance back to zero.
-# Verifies the group exists (404), reuses calculate_group_balances, and simplifies the result with heaps.
+# Enforces login (401) and group membership (404/403), reuses calculate_group_balances, and simplifies with heaps.
 @app.get("/groups/{group_id}/settlements")
-def get_group_settlements(group_id: int):
+def get_group_settlements(group_id: int, current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
-        # Verify the group exists before computing balances and settlement transfers.
-        group = conn.execute(
-            "SELECT id FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
-        if group is None:
-            raise HTTPException(status_code=404, detail="Group not found")
+        require_group_member(conn, group_id, current_user["id"])
 
         balances = calculate_group_balances(conn, group_id)
     finally:
