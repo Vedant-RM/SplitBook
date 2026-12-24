@@ -935,8 +935,59 @@ def record_settlement(
     }
 
 
+# Returns the history of all recorded repayments in a group (newest first), including both names and IST time.
+# We join and alias the members table twice (m_from and m_to) because SQL needs distinct names when a single
+# row references two different people from the same table (the payer and the recipient).
+@app.get("/groups/{group_id}/settlements/history")
+def list_settlement_history(
+    group_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = database.get_connection()
+    try:
+        require_group_member(conn, group_id, current_user["id"])
+
+        rows = conn.execute(
+            """
+            SELECT
+                s.id,
+                s.group_id,
+                s.from_member_id,
+                m_from.name AS from_member_name,
+                s.to_member_id,
+                m_to.name AS to_member_name,
+                s.amount_rupees,
+                datetime(s.created_at, '+5 hours', '+30 minutes') AS created_at
+            FROM settlements AS s
+            JOIN members AS m_from ON s.from_member_id = m_from.id
+            JOIN members AS m_to ON s.to_member_id = m_to.id
+            WHERE s.group_id = ?
+            ORDER BY s.id DESC
+            """,
+            (group_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return [
+        {
+            "id": row["id"],
+            "group_id": row["group_id"],
+            "from_member_id": row["from_member_id"],
+            "from_member_name": row["from_member_name"],
+            "to_member_id": row["to_member_id"],
+            "to_member_name": row["to_member_name"],
+            "amount_rupees": round(row["amount_rupees"], 2),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
 # Deletes a recorded settlement from a group so balances revert as if the repayment never happened.
-# Verifying both id and group_id prevents a member of one group from deleting a settlement in another group.
+# Verifying both id and group_id prevents a member of one group from deleting a settlement in another group,
+# and performing the delete + notification in one transaction ensures the other person is always informed
+# (or neither change happens if an error occurs).
 @app.delete("/groups/{group_id}/settlements/{settlement_id}")
 def delete_settlement(
     group_id: int,
@@ -948,17 +999,54 @@ def delete_settlement(
         require_group_member(conn, group_id, current_user["id"])
 
         existing = conn.execute(
-            "SELECT id FROM settlements WHERE id = ? AND group_id = ?",
+            """
+            SELECT
+                s.id,
+                s.amount_rupees,
+                s.from_member_id,
+                s.to_member_id,
+                m_from.user_id AS from_user_id,
+                m_to.user_id AS to_user_id,
+                g.name AS group_name
+            FROM settlements AS s
+            JOIN members AS m_from ON s.from_member_id = m_from.id
+            JOIN members AS m_to ON s.to_member_id = m_to.id
+            JOIN groups AS g ON s.group_id = g.id
+            WHERE s.id = ? AND s.group_id = ?
+            """,
             (settlement_id, group_id),
         ).fetchone()
         if existing is None:
             raise HTTPException(status_code=404, detail="Settlement not found")
 
-        conn.execute(
-            "DELETE FROM settlements WHERE id = ? AND group_id = ?",
-            (settlement_id, group_id),
+        # Notify the receiver by default; if the receiver themselves deletes it, notify the sender instead.
+        notify_user_id = (
+            existing["from_user_id"]
+            if current_user["id"] == existing["to_user_id"]
+            else existing["to_user_id"]
         )
-        conn.commit()
+        message = (
+            f"{current_user['username']} removed a "
+            f"₹{existing['amount_rupees']:.2f} settlement in {existing['group_name']}."
+        )
+
+        # Delete the settlement and create the notification atomically so both succeed or roll back together.
+        try:
+            conn.execute(
+                "DELETE FROM settlements WHERE id = ? AND group_id = ?",
+                (settlement_id, group_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO notifications (user_id, group_id, message, is_read)
+                VALUES (?, ?, ?, 0)
+                """,
+                (notify_user_id, group_id, message),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
 
