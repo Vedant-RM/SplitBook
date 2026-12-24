@@ -1,6 +1,6 @@
 # This file handles all setup and connection logic for the SQLite database.
 # It gives the rest of the app a helper to open properly configured connections
-# and creates the tables needed to track groups, members, expenses, and splits.
+# and creates the tables needed to track users, groups, members, expenses, and splits.
 
 # Import Python's built-in SQLite library and define the database file path
 # in one place so every connection points to the same file.
@@ -27,21 +27,36 @@ def init_db():
     try:
         conn.executescript(
             """
-            -- Stores expense-splitting groups; id auto-increments and created_at records when the group was made
+            -- Stores user accounts; username is UNIQUE COLLATE NOCASE to prevent duplicates differing only by case,
+            -- password_hash holds a hashed password (never plaintext), and timestamps track signup and activity
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                last_active_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- Stores expense-splitting groups; name is UNIQUE COLLATE NOCASE so group name + join_code_hash uniquely
+            -- identifies a group without storing join codes in plaintext
             CREATE TABLE IF NOT EXISTS groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                join_code_hash TEXT NOT NULL,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
-            -- Stores people belonging to each group; COLLATE NOCASE prevents duplicate names that only differ in capitalization
+            -- Stores memberships linking users to groups; UNIQUE(group_id, user_id) prevents the same user from
+            -- joining a group twice while still allowing them to belong to multiple different groups
             CREATE TABLE IF NOT EXISTS members (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
                 name TEXT NOT NULL,
-                UNIQUE(group_id, name COLLATE NOCASE),
+                UNIQUE(group_id, user_id),
                 -- ON DELETE CASCADE automatically deletes child rows when the referenced parent row is deleted
-                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
+                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             -- Stores individual expenses linked to a group and the member who paid; amounts are stored in paise to avoid floating-point rounding bugs
