@@ -80,6 +80,33 @@ def init_db():
                 FOREIGN KEY (expense_id) REFERENCES expenses(id) ON DELETE CASCADE,
                 FOREIGN KEY (member_id) REFERENCES members(id)
             );
+
+            -- Stores recorded repayments between members separately from expenses so paying off a debt
+            -- does not inflate the group's total spending or confuse repayments with new shared costs
+            CREATE TABLE IF NOT EXISTS settlements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                from_member_id INTEGER NOT NULL,
+                to_member_id INTEGER NOT NULL,
+                amount_paise INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
+                FOREIGN KEY (from_member_id) REFERENCES members(id),
+                FOREIGN KEY (to_member_id) REFERENCES members(id)
+            );
+
+            -- Stores per-user alerts (optionally tied to a group); SQLite has no native boolean type,
+            -- so is_read uses integers where 0 means unread and 1 means read
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                group_id INTEGER,
+                message TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
+            );
             """
         )
         conn.commit()
