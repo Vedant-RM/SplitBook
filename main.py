@@ -12,19 +12,105 @@ from typing import List, Literal, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+import auth
 import database
 
 
 # Runs startup logic when the server boots and handles teardown when it shuts down.
-# Calling init_db() before yield ensures the required tables exist before any request is handled.
+# Calling init_db() before yield ensures the required tables exist before any request is handled,
+# and running cleanup_inactive_users purges accounts idle for over 365 days on startup.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_db()
+    conn = database.get_connection()
+    try:
+        auth.cleanup_inactive_users(conn)
+    finally:
+        conn.close()
     yield
 
 
 # Create the FastAPI application and attach the lifespan hook so startup runs automatically.
 app = FastAPI(lifespan=lifespan)
+
+
+# Defines and validates the JSON body for signup and login requests.
+# Strips surrounding whitespace from username while preserving password exactly,
+# rejecting empty usernames and passwords shorter than 6 characters before hitting the database.
+class AuthRequest(BaseModel):
+    username: str
+    password: str = Field(min_length=6)
+
+    @field_validator("username")
+    @classmethod
+    def username_must_not_be_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("username must not be empty")
+        return cleaned
+
+
+# Creates a new user account with a salted password hash and returns HTTP 201 with an auth token.
+# Catches IntegrityError from the UNIQUE COLLATE NOCASE username constraint to return a clear HTTP 409.
+@app.post("/auth/signup", status_code=201)
+def signup(payload: AuthRequest):
+    password_hash = auth.hash_password(payload.password)
+    conn = database.get_connection()
+    try:
+        try:
+            cursor = conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (payload.username, password_hash),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=409,
+                detail="Username already exists",
+            )
+        user_id = cursor.lastrowid
+    finally:
+        conn.close()
+
+    return {
+        "id": user_id,
+        "username": payload.username,
+        "token": auth.create_token(user_id),
+    }
+
+
+# Authenticates an existing user, refreshes last_active_at, and returns a signed token.
+# Purges 365-day inactive accounts first and returns a generic 401 message on failure
+# so attackers cannot tell whether the username or the password was wrong.
+@app.post("/auth/login")
+def login(payload: AuthRequest):
+    conn = database.get_connection()
+    try:
+        auth.cleanup_inactive_users(conn)
+
+        user = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            (payload.username,),
+        ).fetchone()
+        if user is None or not auth.verify_password(payload.password, user["password_hash"]):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid username or password",
+            )
+
+        conn.execute(
+            "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "token": auth.create_token(user["id"]),
+    }
 
 
 # Defines and cleans the JSON body for creating a group, stripping whitespace so blank names are rejected.
