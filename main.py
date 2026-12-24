@@ -9,7 +9,8 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 import auth
@@ -113,10 +114,50 @@ def login(payload: AuthRequest):
     }
 
 
-# Defines and cleans the JSON body for creating a group, stripping whitespace so blank names are rejected.
+# Define FastAPI's HTTP Bearer scheme so Swagger UI shows an Authorize button
+# and routes can automatically extract tokens from the "Authorization: Bearer <token>" header.
+security = HTTPBearer()
+
+
+# Shared auth dependency passed into protected routes via Depends(get_current_user).
+# Running this check in one reusable function verifies the token, confirms the user still exists
+# (catching accounts purged after 365 days), refreshes last_active_at, and hands the route the user dict.
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+    user_id = auth.verify_token(credentials.credentials)
+    if user_id is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+        )
+
+    conn = database.get_connection()
+    try:
+        user = conn.execute(
+            "SELECT id, username FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="User not found or account expired",
+            )
+
+        conn.execute(
+            "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (user_id,),
+        )
+        conn.commit()
+        return dict(user)
+    finally:
+        conn.close()
+
+
+# Defines and cleans the JSON body for creating a group, stripping whitespace so blank names
+# and short join codes (under 4 characters after trimming) are rejected before hitting the database.
 # Pydantic validates incoming JSON payloads (types and constraints) before the route runs
 class GroupCreate(BaseModel):
     name: str
+    join_code: str
 
     @field_validator("name")
     @classmethod
@@ -126,32 +167,119 @@ class GroupCreate(BaseModel):
             raise ValueError("name must not be empty")
         return cleaned
 
+    @field_validator("join_code")
+    @classmethod
+    def join_code_must_be_long_enough(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 4:
+            raise ValueError("join_code must be at least 4 characters")
+        return cleaned
 
-# Creates a new group, inserts it into SQLite, and returns HTTP 201 with the generated id.
-# Using try/finally ensures the database connection closes even if the query fails.
+
+# Defines and validates the JSON body for joining an existing group by name and join code.
+# Strips whitespace from both fields and rejects empty values before querying SQLite.
+class GroupJoin(BaseModel):
+    name: str
+    join_code: str
+
+    @field_validator("name", "join_code")
+    @classmethod
+    def field_must_not_be_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("field must not be empty")
+        return cleaned
+
+
+# Creates a new password-protected group and automatically adds the creator as its first member.
+# Reusing auth.hash_password for join_code avoids storing join codes in plaintext and keeps the
+# group insert + creator membership insert in one transaction so a group is never created ownerless.
 @app.post("/groups", status_code=201)
-def create_group(group: GroupCreate):
+def create_group(group: GroupCreate, current_user: dict = Depends(get_current_user)):
+    join_code_hash = auth.hash_password(group.join_code)
     conn = database.get_connection()
     try:
-        # Parameterized queries (?) separate SQL code from user input to prevent SQL injection
-        cursor = conn.execute(
-            "INSERT INTO groups (name) VALUES (?)",
-            (group.name,),
-        )
-        conn.commit()
-        new_id = cursor.lastrowid
+        try:
+            # Parameterized queries (?) separate SQL code from user input to prevent SQL injection
+            cursor = conn.execute(
+                "INSERT INTO groups (name, join_code_hash) VALUES (?, ?)",
+                (group.name, join_code_hash),
+            )
+            group_id = cursor.lastrowid
+            conn.execute(
+                "INSERT INTO members (group_id, user_id, name) VALUES (?, ?, ?)",
+                (group_id, current_user["id"], current_user["username"]),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Group name already exists",
+            )
+        except Exception:
+            conn.rollback()
+            raise
     finally:
         conn.close()
-    return {"id": new_id, "name": group.name}
+    return {"id": group_id, "name": group.name}
 
 
-# Fetches all groups from the database and converts each sqlite3.Row into a plain dict
-# so FastAPI can serialize the list directly into a JSON response.
-@app.get("/groups")
-def list_groups():
+# Adds the logged-in user to an existing group after verifying its name and join code.
+# Uses a generic 401 message so callers cannot tell whether the group name or join code was wrong,
+# and catches UNIQUE(group_id, user_id) violations as HTTP 409 if the user already belongs to it.
+@app.post("/groups/join")
+def join_group(payload: GroupJoin, current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
-        rows = conn.execute("SELECT id, name, created_at FROM groups").fetchall()
+        group = conn.execute(
+            "SELECT id, name, join_code_hash FROM groups WHERE name = ?",
+            (payload.name,),
+        ).fetchone()
+        if group is None or not auth.verify_password(payload.join_code, group["join_code_hash"]):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid group name or join code",
+            )
+
+        try:
+            cursor = conn.execute(
+                "INSERT INTO members (group_id, user_id, name) VALUES (?, ?, ?)",
+                (group["id"], current_user["id"], current_user["username"]),
+            )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=409,
+                detail="You are already a member of this group",
+            )
+        member_id = cursor.lastrowid
+    finally:
+        conn.close()
+
+    return {
+        "group_id": group["id"],
+        "name": group["name"],
+        "member_id": member_id,
+    }
+
+
+# Lists only the groups that the logged-in user belongs to, ordered by groups.id ASC.
+# Explicitly selects id, name, and created_at so join_code_hash is never exposed in API responses.
+@app.get("/groups")
+def list_groups(current_user: dict = Depends(get_current_user)):
+    conn = database.get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT g.id, g.name, g.created_at
+            FROM groups AS g
+            JOIN members AS m ON g.id = m.group_id
+            WHERE m.user_id = ?
+            ORDER BY g.id ASC
+            """,
+            (current_user["id"],),
+        ).fetchall()
     finally:
         conn.close()
     return [dict(row) for row in rows]
