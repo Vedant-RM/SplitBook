@@ -2,7 +2,7 @@
 # It uses only Python's standard library so user authentication works without extra dependencies,
 # keeping passwords salted/hashed and tokens tamper-evident with HMAC-SHA256.
 
-# Import standard library cryptography, encoding, serialization, environment, and time utilities.
+# Import standard library cryptography, encoding, serialization, environment, path, and time utilities.
 import base64
 import hashlib
 import hmac
@@ -10,11 +10,45 @@ import json
 import os
 import secrets
 import time
+from pathlib import Path
 
-# Read the token signing secret from the environment so production can override the dev fallback.
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+
+# Reads KEY=VALUE pairs from a local .env file using only the standard library so local secrets
+# work without extra dependencies. setdefault ensures real environment variables take precedence.
+def _load_local_env(env_path: Path) -> None:
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+_load_local_env(Path(__file__).resolve().parent / ".env")
+
+# Fail loudly at startup if SECRET_KEY is missing or shorter than 32 characters instead of using
+# a hardcoded fallback: a known or weak signing key lets anyone forge valid auth tokens.
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY or len(SECRET_KEY.strip()) < 32:
+    raise RuntimeError(
+        "SECRET_KEY environment variable must be set and at least 32 characters long."
+    )
+
 TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
-PBKDF2_ITERATIONS = 100_000
+
+# Bumped to 600_000 iterations (OWASP PBKDF2-HMAC-SHA256 guidance) to slow down offline brute-force
+# attacks if password hashes leak. Legacy 2-part hashes still verify using LEGACY_PBKDF2_ITERATIONS
+# so existing accounts keep working seamlessly without forcing immediate password resets.
+PBKDF2_ITERATIONS = 600_000
+LEGACY_PBKDF2_ITERATIONS = 100_000
 
 
 # Encodes bytes as URL-safe base64 without trailing "=" padding so tokens stay clean in headers/URLs.
@@ -39,7 +73,8 @@ def _sign(payload_b64: str) -> str:
 
 
 # Hashes a plaintext password using PBKDF2-HMAC-SHA256 with a fresh 16-byte random salt.
-# Storing salt_hex:hash_hex ensures identical passwords produce different hashes and resists rainbow tables.
+# Storing iterations:salt_hex:hash_hex embeds the cost factor so future bumps stay backward-compatible
+# and identical passwords always produce different hashes (resisting rainbow tables).
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     derived = hashlib.pbkdf2_hmac(
@@ -48,14 +83,27 @@ def hash_password(password: str) -> str:
         salt,
         PBKDF2_ITERATIONS,
     )
-    return f"{salt.hex()}:{derived.hex()}"
+    return f"{PBKDF2_ITERATIONS}:{salt.hex()}:{derived.hex()}"
 
 
-# Verifies a candidate password against a stored salt_hex:hash_hex value.
-# hmac.compare_digest performs a constant-time comparison to prevent timing side-channel attacks.
+# Verifies a candidate password against either the new 3-part format (iterations:salt_hex:hash_hex)
+# or the legacy 2-part format (salt_hex:hash_hex, defaulting to 100_000 iterations) so existing
+# accounts continue to work. hmac.compare_digest prevents timing side-channel attacks.
 def verify_password(password: str, stored_hash: str) -> bool:
     try:
-        salt_hex, expected_hash_hex = stored_hash.split(":", 1)
+        parts = stored_hash.split(":")
+        if len(parts) == 3:
+            iter_str, salt_hex, expected_hash_hex = parts
+            if not iter_str.isascii() or not iter_str.isdigit():
+                return False
+            iterations = int(iter_str)
+            if iterations <= 0:
+                return False
+        elif len(parts) == 2:
+            salt_hex, expected_hash_hex = parts
+            iterations = LEGACY_PBKDF2_ITERATIONS
+        else:
+            return False
         salt = bytes.fromhex(salt_hex)
     except (AttributeError, ValueError):
         return False
@@ -64,7 +112,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
         "sha256",
         password.encode("utf-8"),
         salt,
-        PBKDF2_ITERATIONS,
+        iterations,
     )
     return hmac.compare_digest(derived.hex(), expected_hash_hex)
 

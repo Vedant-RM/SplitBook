@@ -37,19 +37,19 @@ app = FastAPI(lifespan=lifespan)
 
 
 # Defines and validates the JSON body for signup and login requests.
-# Strips surrounding whitespace from username while preserving password exactly,
-# rejecting empty usernames and passwords shorter than 6 characters before hitting the database.
+# Strips username before length validation while preserving password exactly so leading/trailing
+# spaces remain significant. Capping username/password lengths blocks oversized payloads and prevents
+# CPU exhaustion during PBKDF2 hashing on absurdly long passwords.
 class AuthRequest(BaseModel):
-    username: str
-    password: str = Field(min_length=6)
+    username: str = Field(min_length=3, max_length=50)
+    password: str = Field(min_length=8, max_length=128)
 
-    @field_validator("username")
+    @field_validator("username", mode="before")
     @classmethod
-    def username_must_not_be_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("username must not be empty")
-        return cleaned
+    def strip_username(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 # Creates a new user account with a salted password hash and returns HTTP 201 with an auth token.
@@ -153,43 +153,35 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         conn.close()
 
 
-# Defines and cleans the JSON body for creating a group, stripping whitespace so blank names
-# and short join codes (under 4 characters after trimming) are rejected before hitting the database.
-# Pydantic validates incoming JSON payloads (types and constraints) before the route runs
+# Defines and validates the JSON body for creating a group.
+# Strips whitespace before checking bounds so blank or padded names/join codes cannot slip past
+# min_length, and max_length caps prevent oversized storage payloads and PBKDF2 hashing abuse.
+# Pydantic validates incoming JSON payloads (types and constraints) before the route runs.
 class GroupCreate(BaseModel):
-    name: str
-    join_code: str
+    name: str = Field(min_length=1, max_length=80)
+    join_code: str = Field(min_length=6, max_length=64)
 
-    @field_validator("name")
+    @field_validator("name", "join_code", mode="before")
     @classmethod
-    def name_must_not_be_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("name must not be empty")
-        return cleaned
-
-    @field_validator("join_code")
-    @classmethod
-    def join_code_must_be_long_enough(cls, value: str) -> str:
-        cleaned = value.strip()
-        if len(cleaned) < 4:
-            raise ValueError("join_code must be at least 4 characters")
-        return cleaned
+    def strip_fields(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 # Defines and validates the JSON body for joining an existing group by name and join code.
-# Strips whitespace from both fields and rejects empty values before querying SQLite.
+# Strips whitespace before checking length bounds to reject blank inputs and prevent oversized
+# payloads or excessive PBKDF2 work when verifying arbitrary caller-supplied join codes.
 class GroupJoin(BaseModel):
-    name: str
-    join_code: str
+    name: str = Field(min_length=1, max_length=80)
+    join_code: str = Field(min_length=1, max_length=64)
 
-    @field_validator("name", "join_code")
+    @field_validator("name", "join_code", mode="before")
     @classmethod
-    def field_must_not_be_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("field must not be empty")
-        return cleaned
+    def strip_fields(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 # Creates a new password-protected group and automatically adds the creator as its first member.
@@ -327,10 +319,11 @@ def list_members(group_id: int, current_user: dict = Depends(get_current_user)):
 
 
 # Represents a single member's share when an expense uses exact (custom) amounts.
-# Field(gt=0) and the rounding validator ensure every split is positive and cleanly rounded to 2 decimal places.
+# Numeric caps (gt=0, le=1_000_000, allow_inf_nan=False) block non-finite values (NaN/Inf) and
+# extreme amounts that could corrupt balances or overflow calculations, then round to 2 decimals.
 class ExactSplit(BaseModel):
     member_id: int
-    amount_rupees: float = Field(gt=0)
+    amount_rupees: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
 
     @field_validator("amount_rupees")
     @classmethod
@@ -342,13 +335,13 @@ class ExactSplit(BaseModel):
 
 
 # Defines and validates the JSON body for recording or updating an expense in a group.
-# Restricting split_type with Literal catches invalid modes early; participant_ids lets equal splits
-# target only a subset of members (defaulting to everyone in the group when omitted or null), and
-# the validators round amounts to 2 decimal places and reject blank descriptions.
+# Restricting split_type with Literal catches invalid modes early; Pydantic length and numeric caps
+# reject oversized descriptions, non-finite floats (NaN/Inf), and unrealistic amounts before they can
+# abuse storage or corrupt ledger math.
 class ExpenseCreate(BaseModel):
     paid_by: int
-    amount_rupees: float = Field(gt=0)
-    description: str
+    amount_rupees: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    description: str = Field(min_length=1, max_length=200)
     split_type: Literal["equal", "exact"]
     splits: Optional[List[ExactSplit]] = None
     participant_ids: Optional[List[int]] = None
@@ -361,13 +354,12 @@ class ExpenseCreate(BaseModel):
             raise ValueError("amount_rupees must be at least 0.01")
         return rounded
 
-    @field_validator("description")
+    @field_validator("description", mode="before")
     @classmethod
-    def description_must_not_be_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("description must not be empty")
-        return cleaned
+    def strip_description(cls, value):
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 # Validates the payer and computes the per-member split list for an expense in a group.
@@ -932,11 +924,11 @@ def get_group_settlements(group_id: int, current_user: dict = Depends(get_curren
 
 
 # Defines and validates the JSON body for recording a repayment between group members.
-# Field(gt=0) and the rounding validator ensure every settlement is at least ₹0.01; from_member_id is
-# omitted because it is derived from the authenticated user's token so nobody can pay as someone else.
+# Numeric caps (gt=0, le=1_000_000, allow_inf_nan=False) prevent NaN/Inf and extreme repayments from
+# corrupting balances, while from_member_id is derived from the auth token to prevent impersonation.
 class SettlementCreate(BaseModel):
     to_member_id: int
-    amount_rupees: float = Field(gt=0)
+    amount_rupees: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
 
     @field_validator("amount_rupees")
     @classmethod
