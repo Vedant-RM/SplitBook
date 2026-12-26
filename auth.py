@@ -118,10 +118,13 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 # Creates a stateless HMAC-SHA256 signed token formatted as "<payload_b64>.<sig_b64>".
-# The payload holds user_id and an expiration timestamp 7 days in the future so tokens expire automatically.
-def create_token(user_id: int) -> str:
+# Embedding "ver" (token_version) lets the server revoke all active tokens for a user simply by
+# incrementing one integer column on the users row instead of storing a growing blocklist table.
+def create_token(user_id: int, username: str, token_version: int) -> str:
     payload = {
         "user_id": user_id,
+        "username": username,
+        "ver": token_version,
         "exp": int(time.time()) + TOKEN_TTL_SECONDS,
     }
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -130,9 +133,10 @@ def create_token(user_id: int) -> str:
     return f"{payload_b64}.{signature}"
 
 
-# Validates a signed token's structure, HMAC signature, and expiration time.
-# Returns the embedded user_id when valid, or None if the token was tampered with, malformed, or expired.
-def verify_token(token: str) -> int | None:
+# Validates a signed token's structure, HMAC signature, version claim, and expiration time.
+# Returns the decoded payload dict when valid, or None if tampered with, malformed, expired,
+# or missing an integer "ver" claim (rejecting older tokens issued before revocation support).
+def verify_token(token: str) -> dict | None:
     if not isinstance(token, str):
         return None
 
@@ -149,17 +153,20 @@ def verify_token(token: str) -> int | None:
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         user_id = payload["user_id"]
         exp = payload["exp"]
+        ver = payload["ver"]
     except (ValueError, KeyError, TypeError, UnicodeDecodeError):
         return None
 
     if isinstance(user_id, bool) or not isinstance(user_id, int):
+        return None
+    if isinstance(ver, bool) or not isinstance(ver, int):
         return None
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return None
     if time.time() >= exp:
         return None
 
-    return user_id
+    return payload
 
 
 # Removes user accounts that have been inactive for more than 365 days and commits the change.

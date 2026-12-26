@@ -112,7 +112,7 @@ def signup(payload: AuthRequest, request: Request):
     return {
         "id": user_id,
         "username": payload.username,
-        "token": auth.create_token(user_id),
+        "token": auth.create_token(user_id, payload.username, token_version=1),
     }
 
 
@@ -127,7 +127,7 @@ def login(payload: AuthRequest, request: Request):
         auth.cleanup_inactive_users(conn)
 
         user = conn.execute(
-            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            "SELECT id, username, password_hash, token_version FROM users WHERE username = ?",
             (payload.username,),
         ).fetchone()
         if user is None:
@@ -153,7 +153,9 @@ def login(payload: AuthRequest, request: Request):
     return {
         "id": user["id"],
         "username": user["username"],
-        "token": auth.create_token(user["id"]),
+        "token": auth.create_token(
+            user["id"], user["username"], token_version=user["token_version"]
+        ),
     }
 
 
@@ -164,19 +166,21 @@ security = HTTPBearer()
 
 # Shared auth dependency passed into protected routes via Depends(get_current_user).
 # Running this check in one reusable function verifies the token, confirms the user still exists
-# (catching accounts purged after 365 days), refreshes last_active_at, and hands the route the user dict.
+# (catching accounts purged after 365 days), checks token_version to reject revoked tokens without
+# storing a growing blocklist table, refreshes last_active_at, and hands the route the user dict.
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
-    user_id = auth.verify_token(credentials.credentials)
-    if user_id is None:
+    payload = auth.verify_token(credentials.credentials)
+    if payload is None:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired token",
         )
+    user_id = payload["user_id"]
 
     conn = database.get_connection()
     try:
         user = conn.execute(
-            "SELECT id, username FROM users WHERE id = ?",
+            "SELECT id, username, token_version FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
         if user is None:
@@ -184,15 +188,37 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
                 status_code=401,
                 detail="User not found or account expired",
             )
+        if payload.get("ver") != user["token_version"]:
+            raise HTTPException(
+                status_code=401,
+                detail="Token has been revoked",
+            )
 
         conn.execute(
             "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
             (user_id,),
         )
         conn.commit()
-        return dict(user)
+        return {"id": user["id"], "username": user["username"]}
     finally:
         conn.close()
+
+
+# Logs out the authenticated user by incrementing token_version on their users row.
+# Checking token_version on each request invalidates every previously issued token immediately
+# without maintaining a growing token blocklist table that would otherwise need periodic pruning.
+@app.post("/auth/logout")
+def logout(current_user: dict = Depends(get_current_user)):
+    conn = database.get_connection()
+    try:
+        conn.execute(
+            "UPDATE users SET token_version = token_version + 1, last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (current_user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"message": "Logged out successfully"}
 
 
 # Defines and validates the JSON body for creating a group.

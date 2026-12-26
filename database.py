@@ -25,18 +25,34 @@ def get_connection():
 def init_db():
     conn = get_connection()
     try:
-        conn.executescript(
+        conn.execute(
             """
             -- Stores user accounts; username is UNIQUE COLLATE NOCASE to prevent duplicates differing only by case,
-            -- password_hash holds a hashed password (never plaintext), and timestamps track signup and activity
+            -- password_hash holds a hashed password (never plaintext), token_version enables stateless logout/revocation
+            -- without a growing blocklist table, and timestamps track signup and activity
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
+                token_version INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 last_active_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
+            )
+            """
+        )
 
+        # Safely migrate existing expenses.db files that were created before token_version existed.
+        # Using ALTER TABLE preserves all existing users, groups, and ledger data instead of dropping tables.
+        user_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "token_version" not in user_columns:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"
+            )
+
+        conn.executescript(
+            """
             -- Stores expense-splitting groups; name is UNIQUE COLLATE NOCASE so group name + join_code_hash uniquely
             -- identifies a group without storing join codes in plaintext
             CREATE TABLE IF NOT EXISTS groups (
