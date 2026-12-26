@@ -10,10 +10,13 @@ import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import List, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 import auth
@@ -68,6 +71,16 @@ async def lifespan(app: FastAPI):
 
 # Create the FastAPI application and attach the lifespan hook so startup runs automatically.
 app = FastAPI(lifespan=lifespan)
+
+# Serve static assets and the SPA entry page directly from FastAPI so the frontend and JSON API
+# share the exact same origin (scheme, host, and port), avoiding cross-origin (CORS) issues.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def serve_index():
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 # Defines and validates the JSON body for signup and login requests.
@@ -327,14 +340,14 @@ def join_group(payload: GroupJoin, request: Request, current_user: dict = Depend
 
 
 # Lists only the groups that the logged-in user belongs to, ordered by groups.id ASC.
-# Explicitly selects id, name, and created_at so join_code_hash is never exposed in API responses.
+# Explicitly selects id, name, created_at, and your_member_id so join_code_hash is never exposed.
 @app.get("/groups")
 def list_groups(current_user: dict = Depends(get_current_user)):
     conn = database.get_connection()
     try:
         rows = conn.execute(
             """
-            SELECT g.id, g.name, g.created_at
+            SELECT g.id, g.name, g.created_at, m.id AS your_member_id
             FROM groups AS g
             JOIN members AS m ON g.id = m.group_id
             WHERE m.user_id = ?
@@ -347,11 +360,11 @@ def list_groups(current_user: dict = Depends(get_current_user)):
     return [dict(row) for row in rows]
 
 
-# Checks that the requested group exists and that the logged-in user belongs to it.
+# Checks that the requested group exists and that the logged-in user belongs to it, returning their member_id.
 # Status codes convey distinct failures: 401 (from get_current_user) means missing/invalid login,
 # 404 means the group itself does not exist, and 403 means you are logged in but lack permission.
-# Calling this helper on every /groups/{group_id}/... route stops users from reading or modifying other groups' data.
-def require_group_member(conn, group_id: int, user_id: int) -> None:
+# Returning member_id lets write routes enforce strict ownership server-side rather than trusting the client.
+def require_group_member(conn, group_id: int, user_id: int) -> int:
     group = conn.execute(
         "SELECT id FROM groups WHERE id = ?",
         (group_id,),
@@ -368,6 +381,7 @@ def require_group_member(conn, group_id: int, user_id: int) -> None:
             status_code=403,
             detail="You are not a member of this group",
         )
+    return membership["id"]
 
 
 # Lists all members belonging to the specified group as JSON-friendly dicts.
@@ -569,8 +583,8 @@ def create_expense(
 
 
 # Updates an existing expense and replaces its splits in a single transaction.
-# Filtering by both id and group_id prevents a member of one group from editing an expense in another group.
-# Replacing old splits inside one transaction ensures the expense never ends up with missing or stale splits on error.
+# Ownership is enforced server-side (paid_by == your_member_id) because hiding buttons in a UI does not
+# stop callers from sending direct HTTP requests to edit someone else's expense.
 @app.put("/groups/{group_id}/expenses/{expense_id}")
 def update_expense(
     group_id: int,
@@ -580,14 +594,19 @@ def update_expense(
 ):
     conn = database.get_connection()
     try:
-        require_group_member(conn, group_id, current_user["id"])
+        your_member_id = require_group_member(conn, group_id, current_user["id"])
 
         existing = conn.execute(
-            "SELECT id FROM expenses WHERE id = ? AND group_id = ?",
+            "SELECT id, paid_by FROM expenses WHERE id = ? AND group_id = ?",
             (expense_id, group_id),
         ).fetchone()
         if existing is None:
             raise HTTPException(status_code=404, detail="Expense not found")
+        if existing["paid_by"] != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the member who paid for this expense can edit it",
+            )
 
         split_rows = validate_and_build_expense_splits(conn, group_id, expense)
 
@@ -629,7 +648,8 @@ def update_expense(
 
 
 # Deletes an expense and its associated splits from a group.
-# Checking both id and group_id ensures callers cannot delete expenses belonging to a different group.
+# Ownership is enforced server-side (paid_by == your_member_id) so direct API calls cannot delete
+# another member's expense, and filtering by group_id prevents cross-group deletes.
 @app.delete("/groups/{group_id}/expenses/{expense_id}")
 def delete_expense(
     group_id: int,
@@ -638,14 +658,19 @@ def delete_expense(
 ):
     conn = database.get_connection()
     try:
-        require_group_member(conn, group_id, current_user["id"])
+        your_member_id = require_group_member(conn, group_id, current_user["id"])
 
         existing = conn.execute(
-            "SELECT id FROM expenses WHERE id = ? AND group_id = ?",
+            "SELECT id, paid_by FROM expenses WHERE id = ? AND group_id = ?",
             (expense_id, group_id),
         ).fetchone()
         if existing is None:
             raise HTTPException(status_code=404, detail="Expense not found")
+        if existing["paid_by"] != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the member who paid for this expense can delete it",
+            )
 
         try:
             conn.execute(
@@ -994,10 +1019,12 @@ def get_group_settlements(group_id: int, current_user: dict = Depends(get_curren
 
 # Defines and validates the JSON body for recording a repayment between group members.
 # Numeric caps (gt=0, le=1_000_000, allow_inf_nan=False) prevent NaN/Inf and extreme repayments from
-# corrupting balances, while from_member_id is derived from the auth token to prevent impersonation.
+# corrupting balances. from_member_id is optional for backward compatibility and, when provided, is
+# strictly verified server-side against the authenticated user's member_id to block impersonation.
 class SettlementCreate(BaseModel):
     to_member_id: int
     amount_rupees: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    from_member_id: Optional[int] = None
 
     @field_validator("amount_rupees")
     @classmethod
@@ -1009,8 +1036,8 @@ class SettlementCreate(BaseModel):
 
 
 # Records a repayment from the logged-in user to another group member and notifies the recipient.
-# Deriving from_member_id from the auth token prevents impersonation, and writing both the settlement
-# and notification inside one transaction guarantees the recipient is never left unnotified (or vice versa).
+# Enforcing ownership server-side (rejecting any mismatched from_member_id with 403) stops impersonation,
+# and writing the settlement + notification in one transaction keeps both in sync.
 @app.post("/groups/{group_id}/settlements", status_code=201)
 def record_settlement(
     group_id: int,
@@ -1019,14 +1046,19 @@ def record_settlement(
 ):
     conn = database.get_connection()
     try:
-        require_group_member(conn, group_id, current_user["id"])
+        your_member_id = require_group_member(conn, group_id, current_user["id"])
+        if payload.from_member_id is not None and payload.from_member_id != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only record settlements for your own payments",
+            )
 
-        # Look up the caller's own membership row inside this group to set from_member_id securely.
+        # Look up the caller's own display name inside this group for the notification text.
         sender = conn.execute(
-            "SELECT id, name FROM members WHERE group_id = ? AND user_id = ?",
-            (group_id, current_user["id"]),
+            "SELECT name FROM members WHERE id = ? AND group_id = ?",
+            (your_member_id, group_id),
         ).fetchone()
-        from_member_id = sender["id"]
+        from_member_id = your_member_id
         from_name = sender["name"]
 
         # Verify the recipient belongs to this group and the sender is not paying themselves.
@@ -1139,9 +1171,8 @@ def list_settlement_history(
 
 
 # Deletes a recorded settlement from a group so balances revert as if the repayment never happened.
-# Verifying both id and group_id prevents a member of one group from deleting a settlement in another group,
-# and performing the delete + notification in one transaction ensures the other person is always informed
-# (or neither change happens if an error occurs).
+# Enforcing ownership server-side (from_member_id == your_member_id) prevents other members from undoing
+# someone else's repayment via direct API calls, and deleting + notifying atomically keeps records consistent.
 @app.delete("/groups/{group_id}/settlements/{settlement_id}")
 def delete_settlement(
     group_id: int,
@@ -1150,7 +1181,7 @@ def delete_settlement(
 ):
     conn = database.get_connection()
     try:
-        require_group_member(conn, group_id, current_user["id"])
+        your_member_id = require_group_member(conn, group_id, current_user["id"])
 
         existing = conn.execute(
             """
@@ -1172,6 +1203,11 @@ def delete_settlement(
         ).fetchone()
         if existing is None:
             raise HTTPException(status_code=404, detail="Settlement not found")
+        if existing["from_member_id"] != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the member who recorded this settlement can undo it",
+            )
 
         # Notify the receiver by default; if the receiver themselves deletes it, notify the sender instead.
         notify_user_id = (
@@ -1232,6 +1268,23 @@ def list_notifications(current_user: dict = Depends(get_current_user)):
         conn.close()
 
     return [dict(row) for row in rows]
+
+
+# Marks all unread notifications belonging to the logged-in user as read in one UPDATE.
+# Scoping the UPDATE by user_id ensures callers can only clear their own unread alerts.
+@app.post("/notifications/read-all")
+def mark_all_notifications_read(current_user: dict = Depends(get_current_user)):
+    conn = database.get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0",
+            (current_user["id"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"updated_count": cursor.rowcount}
 
 
 # Marks one of the logged-in user's notifications as read (is_read = 1).
