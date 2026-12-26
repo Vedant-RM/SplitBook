@@ -2,9 +2,2290 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>SplitBook</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SplitBook — Group Expense Splitter</title>
+  <style>
+    :root {
+      --bg: #F8FAFC;
+      --surface: #FFFFFF;
+      --border: #E2E8F0;
+      --border-strong: #CBD5E1;
+      --text: #0F172A;
+      --muted: #64748B;
+      --accent: #0F766E;
+      --accent-hover: #115E59;
+      --accent-soft: #F0FDFA;
+      --accent-border: #99F6E4;
+      --pos: #16A34A;
+      --pos-soft: #F0FDF4;
+      --neg: #DC2626;
+      --neg-soft: #FEF2F2;
+      --warn-bg: #FFFBEB;
+      --warn-text: #92400E;
+      --warn-border: #FDE68A;
+      --radius: 10px;
+      --radius-sm: 7px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .hidden { display: none !important; }
+    .money { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .text-pos { color: var(--pos); }
+    .text-neg { color: var(--neg); }
+    .text-muted { color: var(--muted); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background-color 0.12s, border-color 0.12s, color 0.12s, opacity 0.12s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      background: #F1F5F9;
+      border-color: #94A3B8;
+    }
+    .btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFFFFF;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    .btn-danger {
+      background: var(--surface);
+      border-color: #FECACA;
+      color: var(--neg);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--neg-soft);
+      border-color: #F87171;
+    }
+    .btn-ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .btn-ghost:hover:not(:disabled) {
+      background: #F1F5F9;
+      color: var(--text);
+      border-color: transparent;
+    }
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+    .btn-block { width: 100%; }
+
+    /* Form Controls */
+    .field {
+      margin-bottom: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 5px;
+    }
+    .field .hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    input[type="month"],
+    select {
+      width: 100%;
+      padding: 8px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.12s, box-shadow 0.12s;
+    }
+    input:focus, select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+    }
+    input[type="number"] {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Toasts */
+    #toast-container {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 2000;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(380px, calc(100vw - 32px));
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      padding: 11px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow-md);
+      font-size: 13px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      animation: toast-in 0.16s ease-out;
+    }
+    .toast.error {
+      border-color: #FECACA;
+      background: var(--neg-soft);
+      color: #991B1B;
+    }
+    .toast.success {
+      border-color: #BBF7D0;
+      background: var(--pos-soft);
+      color: #166534;
+    }
+    .toast.info {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-hover);
+    }
+    .toast-close {
+      background: transparent;
+      border: none;
+      color: inherit;
+      opacity: 0.65;
+      cursor: pointer;
+      padding: 0;
+      font-size: 16px;
+      line-height: 1;
+    }
+    .toast-close:hover { opacity: 1; }
+    @keyframes toast-in {
+      from { opacity: 0; transform: translateY(-6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Auth Screen */
+    #auth-screen {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px 26px;
+      box-shadow: var(--shadow-sm);
+    }
+    .auth-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #FFFFFF;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 15px;
+      flex-shrink: 0;
+    }
+    .auth-brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .auth-subtitle {
+      margin: 0 0 20px 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .segmented-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: #F1F5F9;
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      margin-bottom: 18px;
+      gap: 3px;
+    }
+    .segmented-tabs button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 7px 10px;
+      border-radius: 5px;
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .segmented-tabs button.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Main Shell */
+    #app-screen {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      height: 56px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .topbar-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .user-chip {
+      font-size: 13px;
+      color: var(--muted);
+      padding: 4px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .user-chip strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    #mobile-menu-btn {
+      display: none;
+      padding: 6px 8px;
+    }
+
+    /* Notifications Dropdown */
+    .notif-wrap {
+      position: relative;
+    }
+    .notif-btn {
+      position: relative;
+      padding: 6px 10px;
+    }
+    .notif-badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--neg);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-variant-numeric: tabular-nums;
+      border: 2px solid var(--surface);
+    }
+    .notif-dropdown {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: min(360px, calc(100vw - 24px));
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-md);
+      z-index: 100;
+      overflow: hidden;
+    }
+    .notif-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .notif-head strong {
+      font-size: 13px;
+    }
+    .notif-list {
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .notif-item {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      cursor: pointer;
+    }
+    .notif-item:last-child { border-bottom: none; }
+    .notif-item.unread {
+      background: var(--accent-soft);
+    }
+    .notif-item:hover {
+      background: #F1F5F9;
+    }
+    .notif-msg {
+      font-size: 13px;
+      color: var(--text);
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .notif-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      margin-top: 6px;
+      flex-shrink: 0;
+    }
+    .notif-time {
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .notif-empty {
+      padding: 24px 14px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    /* Layout */
+    .workspace {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      max-width: 1280px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .sidebar {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 16px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-height: calc(100vh - 56px);
+    }
+    .sidebar-section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      padding: 0 6px;
+      margin: 0;
+    }
+    .group-actions {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    .group-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .group-item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .group-item:hover {
+      background: var(--bg);
+    }
+    .group-item.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-hover);
+      font-weight: 600;
+    }
+    .group-item-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .main-content {
+      padding: 22px 24px 40px;
+      min-width: 0;
+    }
+
+    /* Empty state */
+    .empty-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 40px 24px;
+      text-align: center;
+    }
+    .empty-card h2 {
+      margin: 0 0 6px;
+      font-size: 17px;
+    }
+    .empty-card p {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .empty-actions {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Group header */
+    .group-header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 16px;
+    }
+    .group-header-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .group-title-wrap h2 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .member-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .pill.you {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-hover);
+      font-weight: 600;
+    }
+    .group-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .month-filter {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .month-filter input[type="month"] {
+      width: auto;
+      padding: 6px 9px;
+      font-size: 13px;
+    }
+
+    /* Summary Strip */
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .summary-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .summary-label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 500;
+      margin-bottom: 4px;
+    }
+    .summary-value {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+    .summary-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    /* Section Tabs */
+    .view-tabs {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+      overflow-x: auto;
+    }
+    .view-tabs button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 10px 14px;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+      white-space: nowrap;
+    }
+    .view-tabs button:hover {
+      color: var(--text);
+    }
+    .view-tabs button.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    /* Cards & Lists */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .panel-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .panel-header h3 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .list-row {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .list-row:last-child { border-bottom: none; }
+    .list-row-main {
+      min-width: 0;
+      flex: 1;
+    }
+    .list-row-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 3px;
+      word-break: break-word;
+    }
+    .list-row-meta {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      align-items: center;
+    }
+    .split-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 8px;
+    }
+    .split-chip {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px 7px;
+    }
+    .list-row-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .row-amount {
+      font-size: 16px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .list-empty {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    /* Balances grid */
+    .balances-layout {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-awaiting {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border: 1px solid var(--warn-border);
+    }
+    .badge-neutral {
+      background: #F1F5F9;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .badge-settled {
+      background: var(--pos-soft);
+      color: var(--pos);
+      border: 1px solid #BBF7D0;
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      background: rgba(15, 23, 42, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal {
+      width: 100%;
+      max-width: 480px;
+      max-height: calc(100vh - 32px);
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-md);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-head h3 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .modal-body {
+      padding: 18px;
+    }
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .split-list {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .split-member-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .split-member-row:last-child { border-bottom: none; }
+    .split-check-label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      margin: 0;
+      flex: 1;
+    }
+    .split-check-label input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .split-exact-input {
+      width: 120px !important;
+      padding: 6px 9px !important;
+      text-align: right;
+      font-size: 13px !important;
+    }
+    .remaining-bar {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .remaining-bar.balanced {
+      background: var(--pos-soft);
+      border-color: #BBF7D0;
+      color: var(--pos);
+    }
+    .remaining-bar.unbalanced {
+      background: var(--neg-soft);
+      border-color: #FECACA;
+      color: var(--neg);
+    }
+
+    /* Mobile Sidebar Overlay */
+    .sidebar-backdrop {
+      display: none;
+      position: fixed;
+      inset: 56px 0 0 0;
+      background: rgba(15, 23, 42, 0.35);
+      z-index: 40;
+    }
+
+    @media (max-width: 820px) {
+      #mobile-menu-btn {
+        display: inline-flex;
+      }
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        position: fixed;
+        top: 56px;
+        left: 0;
+        bottom: 0;
+        width: 270px;
+        z-index: 45;
+        min-height: auto;
+        transform: translateX(-100%);
+        transition: transform 0.18s ease-out;
+        box-shadow: var(--shadow-md);
+      }
+      .sidebar.open {
+        transform: translateX(0);
+      }
+      .sidebar-backdrop.open {
+        display: block;
+      }
+      .main-content {
+        padding: 16px 14px 36px;
+      }
+      .summary-strip {
+        grid-template-columns: 1fr;
+      }
+      .list-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .list-row-right {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .two-col {
+        grid-template-columns: 1fr;
+      }
+      .user-chip {
+        display: none;
+      }
+    }
+  </style>
 </head>
 <body>
-  <h1>SplitBook Frontend Ready</h1>
+  <div id="toast-container" aria-live="polite"></div>
+
+  <!-- Auth Screen -->
+  <section id="auth-screen" class="hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark">₹</span>
+        <h1>SplitBook</h1>
+      </div>
+      <p class="auth-subtitle">Simple, fair group expense tracking.</p>
+
+      <div class="segmented-tabs" role="tablist">
+        <button type="button" id="tab-login" class="active" role="tab">Log In</button>
+        <button type="button" id="tab-signup" role="tab">Sign Up</button>
+      </div>
+
+      <form id="auth-form" autocomplete="on">
+        <div class="field">
+          <label for="auth-username">Username</label>
+          <input id="auth-username" type="text" required minlength="3" maxlength="50" autocomplete="username" placeholder="e.g. aarav">
+        </div>
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" required minlength="8" maxlength="128" autocomplete="current-password" placeholder="At least 8 characters">
+          <div class="hint hidden" id="signup-hint">Username: 3–50 chars. Password: 8–128 chars.</div>
+        </div>
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-block">Log In</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main App Shell -->
+  <div id="app-screen" class="hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="mobile-menu-btn" class="btn btn-ghost" aria-label="Toggle groups menu">☰</button>
+        <span class="brand-mark" style="width:26px;height:26px;font-size:13px;">₹</span>
+        <span class="topbar-title">SplitBook</span>
+      </div>
+
+      <div class="topbar-right">
+        <span class="user-chip">Signed in as <strong id="topbar-username"></strong></span>
+
+        <div class="notif-wrap">
+          <button type="button" id="notif-bell-btn" class="btn notif-btn" aria-label="Notifications">
+            <span aria-hidden="true">🔔</span>
+            <span id="notif-badge" class="notif-badge hidden">0</span>
+          </button>
+          <div id="notif-dropdown" class="notif-dropdown hidden" role="region" aria-label="Notifications">
+            <div class="notif-head">
+              <strong>Notifications</strong>
+              <button type="button" id="mark-all-read-btn" class="btn btn-ghost btn-sm">Mark all read</button>
+            </div>
+            <div id="notif-list" class="notif-list"></div>
+          </div>
+        </div>
+
+        <button type="button" id="logout-btn" class="btn btn-sm">Logout</button>
+      </div>
+    </header>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <div class="workspace">
+      <aside id="sidebar" class="sidebar">
+        <div class="group-actions">
+          <button type="button" id="open-create-group-btn" class="btn btn-primary btn-block">+ Create Group</button>
+          <button type="button" id="open-join-group-btn" class="btn btn-block">Join Group</button>
+        </div>
+
+        <h4 class="sidebar-section-title">Your Groups</h4>
+        <div id="group-list" class="group-list"></div>
+      </aside>
+
+      <main class="main-content">
+        <div id="no-group-state" class="empty-card hidden">
+          <h2>No group selected</h2>
+          <p>Create a new group or join an existing one with a join code to start splitting expenses.</p>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary" id="empty-create-group-btn">+ Create Group</button>
+            <button type="button" class="btn" id="empty-join-group-btn">Join Group</button>
+          </div>
+        </div>
+
+        <div id="group-workspace" class="hidden">
+          <section class="group-header">
+            <div class="group-header-top">
+              <div class="group-title-wrap">
+                <h2 id="active-group-name"></h2>
+                <div id="member-pills" class="member-pills"></div>
+              </div>
+              <div class="group-controls">
+                <div class="month-filter">
+                  <input type="month" id="month-filter-input" aria-label="Filter by month">
+                  <button type="button" id="month-clear-btn" class="btn btn-sm">Clear</button>
+                </div>
+                <button type="button" id="open-add-expense-btn" class="btn btn-primary">+ Add Expense</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="summary-strip" aria-label="Group spending summary">
+            <div class="summary-card">
+              <div class="summary-label">Total Group Spend</div>
+              <div class="summary-value money" id="summary-total">₹0.00</div>
+              <div class="summary-sub" id="summary-count">0 expenses</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">You Paid</div>
+              <div class="summary-value money" id="summary-paid">₹0.00</div>
+              <div class="summary-sub" id="summary-scope">All time</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-label">Your Share</div>
+              <div class="summary-value money" id="summary-share">₹0.00</div>
+              <div class="summary-sub">Based on expense splits</div>
+            </div>
+          </section>
+
+          <nav class="view-tabs" role="tablist">
+            <button type="button" class="active" data-tab="expenses" role="tab">Expenses</button>
+            <button type="button" data-tab="balances" role="tab">Balances &amp; Settle Up</button>
+            <button type="button" data-tab="history" role="tab">Settlement History</button>
+          </nav>
+
+          <!-- Expenses Tab -->
+          <section id="tab-panel-expenses" class="panel">
+            <div class="panel-header">
+              <h3>Expenses</h3>
+              <span class="text-muted" id="expenses-subtitle" style="font-size:12px;"></span>
+            </div>
+            <div id="expenses-list"></div>
+          </section>
+
+          <!-- Balances & Settle Up Tab -->
+          <section id="tab-panel-balances" class="balances-layout hidden">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Member Balances</h3>
+                <span class="text-muted" style="font-size:12px;">All time net positions</span>
+              </div>
+              <div id="balances-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Simplified Transfers</h3>
+                <span class="text-muted" style="font-size:12px;">Minimum payments to settle up</span>
+              </div>
+              <div id="settlements-list"></div>
+            </div>
+          </section>
+
+          <!-- Settlement History Tab -->
+          <section id="tab-panel-history" class="panel hidden">
+            <div class="panel-header">
+              <h3>Settlement History</h3>
+              <span class="text-muted" style="font-size:12px;">Newest first (IST)</span>
+            </div>
+            <div id="history-list"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Create Group Modal -->
+  <div id="create-group-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="create-group-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="create-group-title">Create Group</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="create-group-modal">✕</button>
+      </div>
+      <form id="create-group-form">
+        <div class="modal-body">
+          <div class="field">
+            <label for="cg-name">Group Name</label>
+            <input id="cg-name" type="text" required maxlength="80" placeholder="e.g. Goa Trip">
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="cg-code">Join Code</label>
+            <input id="cg-code" type="text" required minlength="6" maxlength="64" placeholder="At least 6 characters">
+            <div class="hint">Share this code with friends so they can join.</div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="create-group-modal">Cancel</button>
+          <button type="submit" id="cg-submit-btn" class="btn btn-primary">Create Group</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Join Group Modal -->
+  <div id="join-group-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="join-group-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="join-group-title">Join Group</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="join-group-modal">✕</button>
+      </div>
+      <form id="join-group-form">
+        <div class="modal-body">
+          <div class="field">
+            <label for="jg-name">Group Name</label>
+            <input id="jg-name" type="text" required maxlength="80" placeholder="Exact group name">
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label for="jg-code">Join Code</label>
+            <input id="jg-code" type="text" required maxlength="64" placeholder="Enter group join code">
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="join-group-modal">Cancel</button>
+          <button type="submit" id="jg-submit-btn" class="btn btn-primary">Join Group</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add / Edit Expense Modal -->
+  <div id="expense-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="expense-modal-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="expense-modal-title">Add Expense</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="expense-modal">✕</button>
+      </div>
+      <form id="expense-form">
+        <div class="modal-body">
+          <div class="field">
+            <label for="exp-desc">Description</label>
+            <input id="exp-desc" type="text" required maxlength="200" placeholder="e.g. Dinner at Indiranagar">
+          </div>
+
+          <div class="two-col">
+            <div class="field">
+              <label for="exp-amount">Amount (₹)</label>
+              <input id="exp-amount" type="number" required min="0.01" max="1000000" step="0.01" placeholder="0.00">
+            </div>
+            <div class="field">
+              <label for="exp-paid-by">Paid By</label>
+              <select id="exp-paid-by" required></select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Split Type</label>
+            <div class="segmented-tabs" style="margin-bottom:0;">
+              <button type="button" id="split-toggle-equal" class="active">Equal</button>
+              <button type="button" id="split-toggle-exact">Exact</button>
+            </div>
+          </div>
+
+          <div id="equal-split-section" class="field" style="margin-bottom:0;">
+            <label>Split Equally Among</label>
+            <div id="equal-members-list" class="split-list"></div>
+            <div class="remaining-bar" id="equal-preview-bar">
+              <span>Per person estimate</span>
+              <span class="money" id="equal-preview-amount">₹0.00</span>
+            </div>
+          </div>
+
+          <div id="exact-split-section" class="field hidden" style="margin-bottom:0;">
+            <label>Exact Share per Member (₹)</label>
+            <div id="exact-members-list" class="split-list"></div>
+            <div class="remaining-bar" id="exact-remaining-bar">
+              <span id="exact-remaining-label">Remaining</span>
+              <span class="money" id="exact-remaining-amount">₹0.00</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="expense-modal">Cancel</button>
+          <button type="submit" id="exp-submit-btn" class="btn btn-primary">Save Expense</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    "use strict";
+
+    const STORAGE_TOKEN_KEY = "splitbook_token";
+    const STORAGE_USER_KEY = "splitbook_username";
+
+    const state = {
+      token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
+      username: localStorage.getItem(STORAGE_USER_KEY) || "",
+      authMode: "login",
+      groups: [],
+      activeGroupId: null,
+      activeTab: "expenses",
+      monthFilter: "",
+      members: [],
+      expenses: [],
+      summary: null,
+      balances: [],
+      settlements: [],
+      history: [],
+      notifications: [],
+      editingExpenseId: null,
+      splitType: "equal",
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function toPaise(val) {
+      const num = Number(val);
+      if (!Number.isFinite(num)) return 0;
+      return Math.round(num * 100);
+    }
+
+    function formatRupees(amount) {
+      const num = Number(amount);
+      if (!Number.isFinite(num)) return "₹0.00";
+      const rounded = Math.round(num * 100) / 100;
+      const abs = Math.abs(rounded).toLocaleString("en-IN", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+      return rounded < 0 ? `-₹${abs}` : `₹${abs}`;
+    }
+
+    function formatPaise(paise) {
+      return formatRupees(paise / 100);
+    }
+
+    function formatIST(ts) {
+      if (!ts) return "";
+      const safe = String(ts).replace(" ", "T");
+      const d = new Date(safe);
+      if (Number.isNaN(d.getTime())) return String(ts) + " IST";
+      return d.toLocaleString("en-IN", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      }) + " IST";
+    }
+
+    function showToast(message, type = "info") {
+      const container = $("toast-container");
+      const toast = document.createElement("div");
+      toast.className = `toast ${type}`;
+
+      const msgEl = document.createElement("span");
+      msgEl.textContent = message;
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "toast-close";
+      closeBtn.setAttribute("aria-label", "Dismiss");
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => toast.remove());
+
+      toast.appendChild(msgEl);
+      toast.appendChild(closeBtn);
+      container.appendChild(toast);
+
+      setTimeout(() => {
+        if (toast.parentNode) toast.remove();
+      }, type === "error" ? 5500 : 3500);
+    }
+
+    function clearSession(toastMsg = "") {
+      state.token = "";
+      state.username = "";
+      state.groups = [];
+      state.activeGroupId = null;
+      state.members = [];
+      state.expenses = [];
+      state.summary = null;
+      state.balances = [];
+      state.settlements = [];
+      state.history = [];
+      state.notifications = [];
+      state.monthFilter = "";
+      localStorage.removeItem(STORAGE_TOKEN_KEY);
+      localStorage.removeItem(STORAGE_USER_KEY);
+      closeAllModals();
+      $("notif-dropdown").classList.add("hidden");
+      renderAppVisibility();
+      if (toastMsg) showToast(toastMsg, "error");
+    }
+
+    function extractApiError(data, status, headers) {
+      if (status === 429) {
+        const retry = headers.get("Retry-After");
+        const base = (data && typeof data.detail === "string")
+          ? data.detail
+          : "Too many requests. Please try again later.";
+        return retry ? `${base} (Retry after ${retry}s)` : base;
+      }
+      if (data && Array.isArray(data.detail)) {
+        return data.detail
+          .map((err) => {
+            const loc = Array.isArray(err.loc)
+              ? err.loc.filter((part) => part !== "body").join(".")
+              : "";
+            const msg = (err.msg || "Invalid input").replace(/^Value error,\s*/i, "");
+            return loc ? `${loc}: ${msg}` : msg;
+          })
+          .join("; ");
+      }
+      if (data && typeof data.detail === "string") {
+        return data.detail;
+      }
+      return `Request failed (${status})`;
+    }
+
+    async function apiFetch(path, options = {}) {
+      const { skipAuthRedirect = false, headers: customHeaders = {}, ...fetchOpts } = options;
+      const headers = { ...customHeaders };
+
+      if (state.token) {
+        headers["Authorization"] = `Bearer ${state.token}`;
+      }
+      if (fetchOpts.body !== undefined && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
+
+      let response;
+      try {
+        response = await fetch(path, { ...fetchOpts, headers });
+      } catch {
+        const msg = "Network error. Please check your connection.";
+        showToast(msg, "error");
+        throw new Error(msg);
+      }
+
+      let data = null;
+      const contentType = response.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        try {
+          data = await response.json();
+        } catch {
+          data = null;
+        }
+      }
+
+      if (!response.ok) {
+        if (response.status === 401 && !skipAuthRedirect) {
+          clearSession("Your session expired or was revoked. Please log in again.");
+          throw new Error("Unauthorized");
+        }
+        const message = extractApiError(data, response.status, response.headers);
+        showToast(message, "error");
+        const err = new Error(message);
+        err.status = response.status;
+        throw err;
+      }
+
+      return data;
+    }
+
+    async function withButtonBusy(button, busyText, fn) {
+      if (!button || button.disabled) return;
+      const originalText = button.textContent;
+      button.disabled = true;
+      button.textContent = busyText;
+      try {
+        return await fn();
+      } finally {
+        button.disabled = false;
+        button.textContent = originalText;
+      }
+    }
+
+    function getActiveGroup() {
+      return state.groups.find((g) => g.id === state.activeGroupId) || null;
+    }
+
+    function renderAppVisibility() {
+      const loggedIn = Boolean(state.token && state.username);
+      $("auth-screen").classList.toggle("hidden", loggedIn);
+      $("app-screen").classList.toggle("hidden", !loggedIn);
+      if (loggedIn) {
+        $("topbar-username").textContent = state.username;
+      }
+    }
+
+    function setAuthMode(mode) {
+      state.authMode = mode;
+      const isLogin = mode === "login";
+      $("tab-login").classList.toggle("active", isLogin);
+      $("tab-signup").classList.toggle("active", !isLogin);
+      $("auth-submit-btn").textContent = isLogin ? "Log In" : "Create Account";
+      $("auth-password").setAttribute("autocomplete", isLogin ? "current-password" : "new-password");
+      $("signup-hint").classList.toggle("hidden", isLogin);
+    }
+
+    function openModal(id) {
+      $(id).classList.remove("hidden");
+    }
+
+    function closeModal(id) {
+      $(id).classList.add("hidden");
+    }
+
+    function closeAllModals() {
+      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    }
+
+    function closeMobileSidebar() {
+      $("sidebar").classList.remove("open");
+      $("sidebar-backdrop").classList.remove("open");
+    }
+
+    /* Data Loading */
+    async function loadInitialData() {
+      await Promise.all([loadGroups(), loadNotifications()]);
+      if (state.groups.length > 0) {
+        const stillExists = state.groups.some((g) => g.id === state.activeGroupId);
+        if (!stillExists) {
+          state.activeGroupId = state.groups[0].id;
+        }
+        renderGroups();
+        await loadActiveGroupData();
+      } else {
+        state.activeGroupId = null;
+        renderGroups();
+        renderActiveGroupShell();
+      }
+    }
+
+    async function loadGroups() {
+      const groups = await apiFetch("/groups");
+      state.groups = Array.isArray(groups) ? groups : [];
+    }
+
+    async function loadNotifications() {
+      const notifs = await apiFetch("/notifications");
+      state.notifications = Array.isArray(notifs) ? notifs : [];
+      renderNotifications();
+    }
+
+    async function loadActiveGroupData() {
+      const group = getActiveGroup();
+      if (!group) {
+        renderActiveGroupShell();
+        return;
+      }
+
+      const monthQuery = state.monthFilter
+        ? `?month=${encodeURIComponent(state.monthFilter)}`
+        : "";
+
+      const [members, expenses, summary, balances, settlements, history] = await Promise.all([
+        apiFetch(`/groups/${group.id}/members`),
+        apiFetch(`/groups/${group.id}/expenses${monthQuery}`),
+        apiFetch(`/groups/${group.id}/summary${monthQuery}`),
+        apiFetch(`/groups/${group.id}/balances`),
+        apiFetch(`/groups/${group.id}/settlements`),
+        apiFetch(`/groups/${group.id}/settlements/history`),
+      ]);
+
+      state.members = members || [];
+      state.expenses = expenses || [];
+      state.summary = summary || null;
+      state.balances = balances || [];
+      state.settlements = settlements || [];
+      state.history = history || [];
+
+      renderActiveGroupShell();
+    }
+
+    async function refreshAllAfterMutation() {
+      await Promise.all([loadActiveGroupData(), loadNotifications()]);
+    }
+
+    /* Rendering */
+    function renderGroups() {
+      const listEl = $("group-list");
+      if (state.groups.length === 0) {
+        listEl.innerHTML = `<div class="text-muted" style="padding:8px 6px;font-size:12px;">No groups yet.</div>`;
+        return;
+      }
+      listEl.innerHTML = state.groups
+        .map((g) => {
+          const active = g.id === state.activeGroupId ? " active" : "";
+          return `<button type="button" class="group-item${active}" data-group-id="${g.id}">
+            <span class="group-item-name">${escapeHtml(g.name)}</span>
+          </button>`;
+        })
+        .join("");
+    }
+
+    function renderNotifications() {
+      const unreadCount = state.notifications.filter((n) => !n.is_read).length;
+      const badge = $("notif-badge");
+      if (unreadCount > 0) {
+        badge.textContent = unreadCount > 99 ? "99+" : String(unreadCount);
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+      $("mark-all-read-btn").disabled = unreadCount === 0;
+
+      const listEl = $("notif-list");
+      if (state.notifications.length === 0) {
+        listEl.innerHTML = `<div class="notif-empty">No notifications yet.</div>`;
+        return;
+      }
+      listEl.innerHTML = state.notifications
+        .map((n) => {
+          const unreadCls = n.is_read ? "" : " unread";
+          const dot = n.is_read ? "" : `<span class="notif-dot" aria-hidden="true"></span>`;
+          return `<div class="notif-item${unreadCls}" data-notif-id="${n.id}" data-is-read="${n.is_read ? 1 : 0}">
+            <div class="notif-msg">${dot}<span>${escapeHtml(n.message)}</span></div>
+            <div class="notif-time">${escapeHtml(formatIST(n.created_at))}</div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    function renderActiveGroupShell() {
+      const group = getActiveGroup();
+      $("no-group-state").classList.toggle("hidden", Boolean(group));
+      $("group-workspace").classList.toggle("hidden", !group);
+      if (!group) return;
+
+      $("active-group-name").textContent = group.name;
+      $("month-filter-input").value = state.monthFilter;
+      $("month-clear-btn").disabled = !state.monthFilter;
+
+      $("member-pills").innerHTML = state.members
+        .map((m) => {
+          const isYou = m.id === group.your_member_id;
+          return `<span class="pill${isYou ? " you" : ""}">${escapeHtml(m.name)}${isYou ? " (You)" : ""}</span>`;
+        })
+        .join("");
+
+      const s = state.summary || {
+        expense_count: 0,
+        total_group_spend_rupees: 0,
+        your_total_paid_rupees: 0,
+        your_total_share_rupees: 0,
+      };
+      $("summary-total").textContent = formatRupees(s.total_group_spend_rupees);
+      $("summary-paid").textContent = formatRupees(s.your_total_paid_rupees);
+      $("summary-share").textContent = formatRupees(s.your_total_share_rupees);
+      $("summary-count").textContent = `${s.expense_count} ${s.expense_count === 1 ? "expense" : "expenses"}`;
+      $("summary-scope").textContent = state.monthFilter ? `Filtered: ${state.monthFilter}` : "All time";
+      $("expenses-subtitle").textContent = state.monthFilter ? `Month: ${state.monthFilter} (IST)` : "Newest first (IST)";
+
+      renderExpenses(group);
+      renderBalances();
+      renderSettlements(group);
+      renderHistory(group);
+      switchTab(state.activeTab);
+    }
+
+    function renderExpenses(group) {
+      const listEl = $("expenses-list");
+      if (state.expenses.length === 0) {
+        const msg = state.monthFilter
+          ? `No expenses recorded in ${state.monthFilter}.`
+          : "No expenses yet. Click + Add Expense to record the first one.";
+        listEl.innerHTML = `<div class="list-empty">${escapeHtml(msg)}</div>`;
+        return;
+      }
+
+      listEl.innerHTML = state.expenses
+        .map((exp) => {
+          const isOwner = exp.paid_by === group.your_member_id;
+          const splitsHtml = (exp.splits || [])
+            .map((sp) => `<span class="split-chip">${escapeHtml(sp.member_name)}: <span class="money">${formatRupees(sp.amount_rupees)}</span></span>`)
+            .join("");
+
+          const actionsHtml = isOwner
+            ? `<div class="row-actions">
+                <button type="button" class="btn btn-sm" data-edit-expense="${exp.id}">Edit</button>
+                <button type="button" class="btn btn-danger btn-sm" data-delete-expense="${exp.id}">Delete</button>
+              </div>`
+            : "";
+
+          return `<div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">${escapeHtml(exp.description)}</div>
+              <div class="list-row-meta">
+                <span>Paid by <strong>${escapeHtml(exp.paid_by_name)}</strong>${isOwner ? " (You)" : ""}</span>
+                <span>•</span>
+                <span>${escapeHtml(formatIST(exp.created_at))}</span>
+              </div>
+              <div class="split-chips">${splitsHtml}</div>
+            </div>
+            <div class="list-row-right">
+              <div class="row-amount money">${formatRupees(exp.amount_rupees)}</div>
+              ${actionsHtml}
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    function renderBalances() {
+      const listEl = $("balances-list");
+      if (state.balances.length === 0) {
+        listEl.innerHTML = `<div class="list-empty">No balance data yet.</div>`;
+        return;
+      }
+      const group = getActiveGroup();
+      listEl.innerHTML = state.balances
+        .map((b) => {
+          const net = Number(b.net_balance_rupees) || 0;
+          let cls = "text-muted";
+          let label = "Settled up";
+          if (net >= 0.01) {
+            cls = "text-pos";
+            label = `Gets back ${formatRupees(net)}`;
+          } else if (net <= -0.01) {
+            cls = "text-neg";
+            label = `Owes ${formatRupees(Math.abs(net))}`;
+          }
+          const isYou = group && b.member_id === group.your_member_id;
+          return `<div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">${escapeHtml(b.member_name)}${isYou ? " (You)" : ""}</div>
+              <div class="list-row-meta">
+                <span>Paid: <span class="money">${formatRupees(b.total_paid_rupees)}</span></span>
+                <span>•</span>
+                <span>Share: <span class="money">${formatRupees(b.total_owed_rupees)}</span></span>
+              </div>
+            </div>
+            <div class="list-row-right">
+              <div class="row-amount money ${cls}">${label}</div>
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    function renderSettlements(group) {
+      const listEl = $("settlements-list");
+      if (state.settlements.length === 0) {
+        listEl.innerHTML = `<div class="list-empty"><span class="badge badge-settled">All settled up!</span></div>`;
+        return;
+      }
+
+      listEl.innerHTML = state.settlements
+        .map((tr, idx) => {
+          const isPayer = tr.from_member_id === group.your_member_id;
+          const isReceiver = tr.to_member_id === group.your_member_id;
+
+          let actionHtml = `<span class="badge badge-neutral">Between members</span>`;
+          if (isPayer) {
+            actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-settle-index="${idx}">Settle Up</button>`;
+          } else if (isReceiver) {
+            actionHtml = `<span class="badge badge-awaiting">Awaiting payment</span>`;
+          }
+
+          return `<div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">
+                ${escapeHtml(tr.from_member_name)}${isPayer ? " (You)" : ""}
+                <span class="text-muted">→</span>
+                ${escapeHtml(tr.to_member_name)}${isReceiver ? " (You)" : ""}
+              </div>
+              <div class="list-row-meta">Suggested transfer</div>
+            </div>
+            <div class="list-row-right" style="flex-direction:row;align-items:center;gap:10px;">
+              <div class="row-amount money ${isPayer ? "text-neg" : isReceiver ? "text-pos" : ""}">${formatRupees(tr.amount_rupees)}</div>
+              ${actionHtml}
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    function renderHistory(group) {
+      const listEl = $("history-list");
+      if (state.history.length === 0) {
+        listEl.innerHTML = `<div class="list-empty">No settlements recorded yet.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = state.history
+        .map((item) => {
+          const isPayer = item.from_member_id === group.your_member_id;
+          const isReceiver = item.to_member_id === group.your_member_id;
+          const undoBtn = isPayer
+            ? `<button type="button" class="btn btn-danger btn-sm" data-undo-settlement="${item.id}">Undo</button>`
+            : "";
+
+          return `<div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">
+                ${escapeHtml(item.from_member_name)}${isPayer ? " (You)" : ""}
+                <span class="text-muted">paid</span>
+                ${escapeHtml(item.to_member_name)}${isReceiver ? " (You)" : ""}
+              </div>
+              <div class="list-row-meta">${escapeHtml(formatIST(item.created_at))}</div>
+            </div>
+            <div class="list-row-right" style="flex-direction:row;align-items:center;gap:10px;">
+              <div class="row-amount money text-pos">${formatRupees(item.amount_rupees)}</div>
+              ${undoBtn}
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+
+    function switchTab(tabName) {
+      state.activeTab = tabName;
+      document.querySelectorAll(".view-tabs button").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.tab === tabName);
+      });
+      $("tab-panel-expenses").classList.toggle("hidden", tabName !== "expenses");
+      $("tab-panel-balances").classList.toggle("hidden", tabName !== "balances");
+      $("tab-panel-history").classList.toggle("hidden", tabName !== "history");
+    }
+
+    /* Expense Modal Helpers */
+    function setSplitType(type) {
+      state.splitType = type;
+      const isEqual = type === "equal";
+      $("split-toggle-equal").classList.toggle("active", isEqual);
+      $("split-toggle-exact").classList.toggle("active", !isEqual);
+      $("equal-split-section").classList.toggle("hidden", !isEqual);
+      $("exact-split-section").classList.toggle("hidden", isEqual);
+      updateSplitLiveFeedback();
+    }
+
+    function openExpenseModal(expenseToEdit = null) {
+      const group = getActiveGroup();
+      if (!group) return;
+
+      state.editingExpenseId = expenseToEdit ? expenseToEdit.id : null;
+      $("expense-modal-title").textContent = expenseToEdit ? "Edit Expense" : "Add Expense";
+      $("exp-submit-btn").textContent = expenseToEdit ? "Save Changes" : "Add Expense";
+
+      $("exp-desc").value = expenseToEdit ? expenseToEdit.description : "";
+      $("exp-amount").value = expenseToEdit ? Number(expenseToEdit.amount_rupees).toFixed(2) : "";
+
+      const paidBySelect = $("exp-paid-by");
+      paidBySelect.innerHTML = state.members
+        .map((m) => `<option value="${m.id}">${escapeHtml(m.name)}${m.id === group.your_member_id ? " (You)" : ""}</option>`)
+        .join("");
+      paidBySelect.value = String(expenseToEdit ? expenseToEdit.paid_by : group.your_member_id);
+      paidBySelect.disabled = Boolean(expenseToEdit);
+
+      const existingSplitMap = new Map();
+      if (expenseToEdit && Array.isArray(expenseToEdit.splits)) {
+        for (const sp of expenseToEdit.splits) {
+          existingSplitMap.set(sp.member_id, Number(sp.amount_rupees));
+        }
+      }
+
+      // Detect whether an existing expense was equal or exact
+      let initialSplitType = "equal";
+      if (expenseToEdit && existingSplitMap.size > 0) {
+        const valsPaise = Array.from(existingSplitMap.values()).map((v) => toPaise(v));
+        const maxDiff = Math.max(...valsPaise) - Math.min(...valsPaise);
+        if (maxDiff > 1) initialSplitType = "exact";
+      }
+
+      $("equal-members-list").innerHTML = state.members
+        .map((m) => {
+          const checked = expenseToEdit ? existingSplitMap.has(m.id) : true;
+          return `<div class="split-member-row">
+            <label class="split-check-label">
+              <input type="checkbox" class="eq-member-cb" value="${m.id}"${checked ? " checked" : ""}>
+              <span>${escapeHtml(m.name)}${m.id === group.your_member_id ? " (You)" : ""}</span>
+            </label>
+          </div>`;
+        })
+        .join("");
+
+      $("exact-members-list").innerHTML = state.members
+        .map((m) => {
+          const val = existingSplitMap.has(m.id) ? existingSplitMap.get(m.id).toFixed(2) : "";
+          return `<div class="split-member-row">
+            <span style="font-size:13px;font-weight:500;">${escapeHtml(m.name)}${m.id === group.your_member_id ? " (You)" : ""}</span>
+            <input type="number" class="split-exact-input exact-member-input" data-member-id="${m.id}" min="0" max="1000000" step="0.01" placeholder="0.00" value="${val}">
+          </div>`;
+        })
+        .join("");
+
+      setSplitType(initialSplitType);
+      openModal("expense-modal");
+      $("exp-desc").focus();
+    }
+
+    function updateSplitLiveFeedback() {
+      const totalPaise = toPaise($("exp-amount").value);
+
+      if (state.splitType === "equal") {
+        const checkedCount = document.querySelectorAll(".eq-member-cb:checked").length;
+        const bar = $("equal-preview-bar");
+        if (checkedCount === 0) {
+          bar.className = "remaining-bar unbalanced";
+          $("equal-preview-amount").textContent = "Select at least 1 member";
+        } else {
+          const base = Math.floor(totalPaise / checkedCount);
+          const rem = totalPaise % checkedCount;
+          bar.className = "remaining-bar";
+          $("equal-preview-amount").textContent = rem > 0
+            ? `${formatPaise(base)} – ${formatPaise(base + 1)}`
+            : formatPaise(base);
+        }
+        return;
+      }
+
+      let allocatedPaise = 0;
+      document.querySelectorAll(".exact-member-input").forEach((inp) => {
+        if (inp.value !== "") {
+          allocatedPaise += toPaise(inp.value);
+        }
+      });
+      const diffPaise = totalPaise - allocatedPaise;
+      const bar = $("exact-remaining-bar");
+      const label = $("exact-remaining-label");
+      const amt = $("exact-remaining-amount");
+
+      if (totalPaise > 0 && diffPaise === 0) {
+        bar.className = "remaining-bar balanced";
+        label.textContent = "Balanced";
+        amt.textContent = "₹0.00 remaining";
+      } else if (diffPaise > 0) {
+        bar.className = "remaining-bar unbalanced";
+        label.textContent = "Remaining to assign";
+        amt.textContent = formatPaise(diffPaise);
+      } else if (diffPaise < 0) {
+        bar.className = "remaining-bar unbalanced";
+        label.textContent = "Over total by";
+        amt.textContent = formatPaise(Math.abs(diffPaise));
+      } else {
+        bar.className = "remaining-bar";
+        label.textContent = "Remaining";
+        amt.textContent = "₹0.00";
+      }
+    }
+
+    /* Event Listeners */
+    $("tab-login").addEventListener("click", () => setAuthMode("login"));
+    $("tab-signup").addEventListener("click", () => setAuthMode("signup"));
+
+    $("auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const username = $("auth-username").value.trim();
+      const password = $("auth-password").value;
+      const endpoint = state.authMode === "login" ? "/auth/login" : "/auth/signup";
+      const busyLabel = state.authMode === "login" ? "Logging in..." : "Creating...";
+
+      await withButtonBusy($("auth-submit-btn"), busyLabel, async () => {
+        try {
+          const res = await apiFetch(endpoint, {
+            method: "POST",
+            body: JSON.stringify({ username, password }),
+            skipAuthRedirect: true,
+          });
+          state.token = res.token;
+          state.username = res.username;
+          localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
+          localStorage.setItem(STORAGE_USER_KEY, state.username);
+          $("auth-password").value = "";
+          renderAppVisibility();
+          showToast(state.authMode === "login" ? "Welcome back!" : "Account created!", "success");
+          await loadInitialData();
+        } catch {
+          // Toast already shown by apiFetch
+        }
+      });
+    });
+
+    $("logout-btn").addEventListener("click", async () => {
+      await withButtonBusy($("logout-btn"), "Logging out...", async () => {
+        try {
+          await apiFetch("/auth/logout", { method: "POST", skipAuthRedirect: true });
+        } catch {
+          // Clear local session regardless
+        }
+        clearSession();
+        showToast("Logged out successfully.", "info");
+      });
+    });
+
+    /* Mobile sidebar */
+    $("mobile-menu-btn").addEventListener("click", () => {
+      $("sidebar").classList.toggle("open");
+      $("sidebar-backdrop").classList.toggle("open");
+    });
+    $("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
+
+    /* Notifications */
+    $("notif-bell-btn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const dd = $("notif-dropdown");
+      const opening = dd.classList.contains("hidden");
+      dd.classList.toggle("hidden", !opening);
+      if (opening) {
+        try {
+          await loadNotifications();
+        } catch {
+          // Handled by apiFetch
+        }
+      }
+    });
+
+    $("notif-dropdown").addEventListener("click", (e) => e.stopPropagation());
+    document.addEventListener("click", () => {
+      $("notif-dropdown").classList.add("hidden");
+    });
+
+    $("notif-list").addEventListener("click", async (e) => {
+      const item = e.target.closest("[data-notif-id]");
+      if (!item || item.dataset.isRead === "1") return;
+      const id = item.dataset.notifId;
+      try {
+        await apiFetch(`/notifications/${id}/read`, { method: "POST" });
+        await loadNotifications();
+      } catch {
+        // Handled by apiFetch
+      }
+    });
+
+    $("mark-all-read-btn").addEventListener("click", async () => {
+      await withButtonBusy($("mark-all-read-btn"), "Updating...", async () => {
+        try {
+          const res = await apiFetch("/notifications/read-all", { method: "POST" });
+          await loadNotifications();
+          showToast(`Marked ${res.updated_count} notification(s) as read.`, "success");
+        } catch {
+          // Handled by apiFetch
+        }
+      });
+    });
+
+    /* Group selection & modals */
+    $("group-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-group-id]");
+      if (!btn) return;
+      const gid = Number(btn.dataset.groupId);
+      if (gid === state.activeGroupId) {
+        closeMobileSidebar();
+        return;
+      }
+      state.activeGroupId = gid;
+      state.monthFilter = "";
+      renderGroups();
+      closeMobileSidebar();
+      try {
+        await loadActiveGroupData();
+      } catch {
+        // Handled by apiFetch
+      }
+    });
+
+    const openCreateGroup = () => {
+      $("create-group-form").reset();
+      openModal("create-group-modal");
+      $("cg-name").focus();
+    };
+    const openJoinGroup = () => {
+      $("join-group-form").reset();
+      openModal("join-group-modal");
+      $("jg-name").focus();
+    };
+
+    $("open-create-group-btn").addEventListener("click", openCreateGroup);
+    $("empty-create-group-btn").addEventListener("click", openCreateGroup);
+    $("open-join-group-btn").addEventListener("click", openJoinGroup);
+    $("empty-join-group-btn").addEventListener("click", openJoinGroup);
+
+    $("create-group-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("cg-name").value.trim();
+      const join_code = $("cg-code").value.trim();
+      await withButtonBusy($("cg-submit-btn"), "Creating...", async () => {
+        try {
+          const res = await apiFetch("/groups", {
+            method: "POST",
+            body: JSON.stringify({ name, join_code }),
+          });
+          closeModal("create-group-modal");
+          closeMobileSidebar();
+          state.activeGroupId = res.id;
+          state.monthFilter = "";
+          await loadGroups();
+          renderGroups();
+          await loadActiveGroupData();
+          showToast(`Group "${res.name}" created.`, "success");
+        } catch {
+          // Handled by apiFetch
+        }
+      });
+    });
+
+    $("join-group-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("jg-name").value.trim();
+      const join_code = $("jg-code").value.trim();
+      await withButtonBusy($("jg-submit-btn"), "Joining...", async () => {
+        try {
+          const res = await apiFetch("/groups/join", {
+            method: "POST",
+            body: JSON.stringify({ name, join_code }),
+            skipAuthRedirect: true,
+          });
+          closeModal("join-group-modal");
+          closeMobileSidebar();
+          state.activeGroupId = res.group_id;
+          state.monthFilter = "";
+          await loadGroups();
+          renderGroups();
+          await loadActiveGroupData();
+          showToast(`Joined "${res.name}".`, "success");
+        } catch {
+          // Handled by apiFetch (shows readable 401/409/429 toast without logging out)
+        }
+      });
+    });
+
+    /* Month filter */
+    $("month-filter-input").addEventListener("change", async (e) => {
+      state.monthFilter = e.target.value || "";
+      try {
+        await loadActiveGroupData();
+      } catch {
+        // Handled by apiFetch
+      }
+    });
+
+    $("month-clear-btn").addEventListener("click", async () => {
+      if (!state.monthFilter) return;
+      state.monthFilter = "";
+      $("month-filter-input").value = "";
+      try {
+        await loadActiveGroupData();
+      } catch {
+        // Handled by apiFetch
+      }
+    });
+
+    /* Tabs */
+    document.querySelectorAll(".view-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    /* Expense modal & actions */
+    $("open-add-expense-btn").addEventListener("click", () => openExpenseModal(null));
+    $("split-toggle-equal").addEventListener("click", () => setSplitType("equal"));
+    $("split-toggle-exact").addEventListener("click", () => setSplitType("exact"));
+    $("exp-amount").addEventListener("input", updateSplitLiveFeedback);
+    $("equal-members-list").addEventListener("change", updateSplitLiveFeedback);
+    $("exact-members-list").addEventListener("input", updateSplitLiveFeedback);
+
+    $("expense-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const group = getActiveGroup();
+      if (!group) return;
+
+      const description = $("exp-desc").value.trim();
+      const amountVal = Number($("exp-amount").value);
+      const amountPaise = toPaise(amountVal);
+      const paid_by = Number($("exp-paid-by").value);
+
+      if (!description) {
+        showToast("Please enter a description.", "error");
+        return;
+      }
+      if (!Number.isFinite(amountVal) || amountPaise <= 0 || amountVal > 1000000) {
+        showToast("Amount must be between ₹0.01 and ₹10,00,000.00.", "error");
+        return;
+      }
+
+      const payload = {
+        description,
+        amount_rupees: Number((amountPaise / 100).toFixed(2)),
+        paid_by,
+        split_type: state.splitType,
+      };
+
+      if (state.splitType === "equal") {
+        const participant_ids = Array.from(document.querySelectorAll(".eq-member-cb:checked"))
+          .map((cb) => Number(cb.value));
+        if (participant_ids.length === 0) {
+          showToast("Select at least one member for an equal split.", "error");
+          return;
+        }
+        payload.participant_ids = participant_ids;
+      } else {
+        const splits = [];
+        let sumPaise = 0;
+        let invalid = false;
+        document.querySelectorAll(".exact-member-input").forEach((inp) => {
+          if (inp.value === "") return;
+          const v = Number(inp.value);
+          if (!Number.isFinite(v) || v < 0) {
+            invalid = true;
+            return;
+          }
+          const p = toPaise(v);
+          if (p > 0) {
+            sumPaise += p;
+            splits.push({
+              member_id: Number(inp.dataset.memberId),
+              amount_rupees: Number((p / 100).toFixed(2)),
+            });
+          }
+        });
+        if (invalid || splits.length === 0) {
+          showToast("Enter valid positive amounts for exact split.", "error");
+          return;
+        }
+        if (sumPaise !== amountPaise) {
+          showToast(`Exact splits must add up to ${formatPaise(amountPaise)}.`, "error");
+          return;
+        }
+        payload.splits = splits;
+      }
+
+      const isEdit = Boolean(state.editingExpenseId);
+      const path = isEdit
+        ? `/groups/${group.id}/expenses/${state.editingExpenseId}`
+        : `/groups/${group.id}/expenses`;
+      const method = isEdit ? "PUT" : "POST";
+
+      await withButtonBusy($("exp-submit-btn"), isEdit ? "Saving..." : "Adding...", async () => {
+        try {
+          await apiFetch(path, { method, body: JSON.stringify(payload) });
+          closeModal("expense-modal");
+          showToast(isEdit ? "Expense updated." : "Expense added.", "success");
+          await refreshAllAfterMutation();
+        } catch {
+          // Handled by apiFetch
+        }
+      });
+    });
+
+    $("expenses-list").addEventListener("click", async (e) => {
+      const editBtn = e.target.closest("[data-edit-expense]");
+      if (editBtn) {
+        const id = Number(editBtn.dataset.editExpense);
+        const exp = state.expenses.find((x) => x.id === id);
+        if (exp) openExpenseModal(exp);
+        return;
+      }
+
+      const delBtn = e.target.closest("[data-delete-expense]");
+      if (delBtn) {
+        const group = getActiveGroup();
+        if (!group) return;
+        const id = Number(delBtn.dataset.deleteExpense);
+        const exp = state.expenses.find((x) => x.id === id);
+        const label = exp ? `"${exp.description}" (${formatRupees(exp.amount_rupees)})` : "this expense";
+        if (!window.confirm(`Delete ${label}? This will update everyone's balances.`)) return;
+
+        await withButtonBusy(delBtn, "Deleting...", async () => {
+          try {
+            await apiFetch(`/groups/${group.id}/expenses/${id}`, { method: "DELETE" });
+            showToast("Expense deleted.", "success");
+            await refreshAllAfterMutation();
+          } catch {
+            // Handled by apiFetch
+          }
+        });
+      }
+    });
+
+    /* Settle Up */
+    $("settlements-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-settle-index]");
+      if (!btn) return;
+      const group = getActiveGroup();
+      if (!group) return;
+      const tr = state.settlements[Number(btn.dataset.settleIndex)];
+      if (!tr || tr.from_member_id !== group.your_member_id) return;
+
+      if (!window.confirm(`Record payment of ${formatRupees(tr.amount_rupees)} to ${tr.to_member_name}?`)) return;
+
+      await withButtonBusy(btn, "Recording...", async () => {
+        try {
+          await apiFetch(`/groups/${group.id}/settlements`, {
+            method: "POST",
+            body: JSON.stringify({
+              from_member_id: tr.from_member_id,
+              to_member_id: tr.to_member_id,
+              amount_rupees: tr.amount_rupees,
+            }),
+          });
+          showToast(`Recorded ${formatRupees(tr.amount_rupees)} payment to ${tr.to_member_name}.`, "success");
+          await refreshAllAfterMutation();
+        } catch {
+          // Handled by apiFetch
+        }
+      });
+    });
+
+    /* Undo Settlement */
+    $("history-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-undo-settlement]");
+      if (!btn) return;
+      const group = getActiveGroup();
+      if (!group) return;
+      const id = Number(btn.dataset.undoSettlement);
+      const item = state.history.find((h) => h.id === id);
+      const label = item ? `${formatRupees(item.amount_rupees)} payment to ${item.to_member_name}` : "this settlement";
+      if (!window.confirm(`Undo ${label}? Balances will revert.`)) return;
+
+      await withButtonBusy(btn, "Undoing...", async () => {
+        try {
+          await apiFetch(`/groups/${group.id}/settlements/${id}`, { method: "DELETE" });
+          showToast("Settlement undone.", "success");
+          await refreshAllAfterMutation();
+        } catch {
+          // Handled by apiFetch
+        }
+      });
+    });
+
+    /* Modal close buttons & backdrop click & Escape */
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+    document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) closeModal(backdrop.id);
+      });
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeAllModals();
+        $("notif-dropdown").classList.add("hidden");
+        closeMobileSidebar();
+      }
+    });
+
+    /* Boot */
+    (async function init() {
+      setAuthMode("login");
+      renderAppVisibility();
+      if (state.token && state.username) {
+        try {
+          await loadInitialData();
+        } catch {
+          // 401 handler clears session and shows login screen
+        }
+      }
+    })();
+  </script>
 </body>
 </html>
