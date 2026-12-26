@@ -7,15 +7,49 @@
 import heapq
 import re
 import sqlite3
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import List, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 import auth
 import database
+
+# Lightweight in-memory sliding-window rate limiter keyed by (client_ip, bucket).
+# A sliding window prevents burst spikes at fixed-window boundaries, and time.monotonic() avoids
+# wall-clock jumps (e.g. NTP adjustments) that could prematurely expire or extend rate limits.
+_rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+def check_rate_limit(
+    request: Request,
+    bucket: str,
+    max_requests: int,
+    window_seconds: int = 60,
+) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    timestamps = _rate_limit_buckets[(client_ip, bucket)]
+    while timestamps and timestamps[0] <= cutoff:
+        timestamps.popleft()
+    if len(timestamps) >= max_requests:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again later.",
+            headers={"Retry-After": str(window_seconds)},
+        )
+    timestamps.append(now)
+
+
+# Precomputed once at startup so login requests for unknown usernames still perform full PBKDF2
+# verification. Running a dummy check equalizes response times with wrong-password attempts and
+# prevents attackers from enumerating valid usernames via a timing side-channel.
+DUMMY_PASSWORD_HASH = auth.hash_password("dummy-password-for-timing")
 
 
 # Runs startup logic when the server boots and handles teardown when it shuts down.
@@ -55,7 +89,8 @@ class AuthRequest(BaseModel):
 # Creates a new user account with a salted password hash and returns HTTP 201 with an auth token.
 # Catches IntegrityError from the UNIQUE COLLATE NOCASE username constraint to return a clear HTTP 409.
 @app.post("/auth/signup", status_code=201)
-def signup(payload: AuthRequest):
+def signup(payload: AuthRequest, request: Request):
+    check_rate_limit(request, bucket="signup", max_requests=5, window_seconds=60)
     password_hash = auth.hash_password(payload.password)
     conn = database.get_connection()
     try:
@@ -85,7 +120,8 @@ def signup(payload: AuthRequest):
 # Purges 365-day inactive accounts first and returns a generic 401 message on failure
 # so attackers cannot tell whether the username or the password was wrong.
 @app.post("/auth/login")
-def login(payload: AuthRequest):
+def login(payload: AuthRequest, request: Request):
+    check_rate_limit(request, bucket="login", max_requests=5, window_seconds=60)
     conn = database.get_connection()
     try:
         auth.cleanup_inactive_users(conn)
@@ -94,7 +130,13 @@ def login(payload: AuthRequest):
             "SELECT id, username, password_hash FROM users WHERE username = ?",
             (payload.username,),
         ).fetchone()
-        if user is None or not auth.verify_password(payload.password, user["password_hash"]):
+        if user is None:
+            auth.verify_password(payload.password, DUMMY_PASSWORD_HASH)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid username or password",
+            )
+        if not auth.verify_password(payload.password, user["password_hash"]):
             raise HTTPException(
                 status_code=401,
                 detail="Invalid username or password",
@@ -222,7 +264,8 @@ def create_group(group: GroupCreate, current_user: dict = Depends(get_current_us
 # Uses a generic 401 message so callers cannot tell whether the group name or join code was wrong,
 # and catches UNIQUE(group_id, user_id) violations as HTTP 409 if the user already belongs to it.
 @app.post("/groups/join")
-def join_group(payload: GroupJoin, current_user: dict = Depends(get_current_user)):
+def join_group(payload: GroupJoin, request: Request, current_user: dict = Depends(get_current_user)):
+    check_rate_limit(request, bucket="group_join", max_requests=5, window_seconds=60)
     conn = database.get_connection()
     try:
         group = conn.execute(
