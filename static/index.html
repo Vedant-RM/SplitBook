@@ -1311,6 +1311,7 @@
     }
 
     function clearSession(toastMsg = "") {
+      stopSyncPolling();
       state.token = "";
       state.username = "";
       state.groups = [];
@@ -1359,7 +1360,7 @@
     let sessionExpiredHandled = false;
 
     async function apiFetch(path, options = {}) {
-      const { skipAuthRedirect = false, headers: customHeaders = {}, ...fetchOpts } = options;
+      const { skipAuthRedirect = false, silent = false, headers: customHeaders = {}, ...fetchOpts } = options;
       const headers = { ...customHeaders };
 
       if (state.token) {
@@ -1374,7 +1375,7 @@
         response = await fetch(path, { ...fetchOpts, headers });
       } catch {
         const msg = "Network error. Please check your connection.";
-        showToast(msg, "error");
+        if (!silent) showToast(msg, "error");
         throw new Error(msg);
       }
 
@@ -1397,7 +1398,7 @@
           throw new Error("Unauthorized");
         }
         const message = extractApiError(data, response.status, response.headers);
-        showToast(message, "error");
+        if (!silent) showToast(message, "error");
         const err = new Error(message);
         err.status = response.status;
         throw err;
@@ -1476,37 +1477,39 @@
       }
     }
 
-    async function loadGroups() {
-      const groups = await apiFetch("/groups");
+    async function loadGroups({ silent = false } = {}) {
+      const groups = await apiFetch("/groups", { silent });
       state.groups = Array.isArray(groups) ? groups : [];
     }
 
-    async function loadNotifications() {
-      const notifs = await apiFetch("/notifications");
+    async function loadNotifications({ silent = false } = {}) {
+      const notifs = await apiFetch("/notifications", { silent });
       state.notifications = Array.isArray(notifs) ? notifs : [];
       renderNotifications();
     }
 
-    async function fetchActiveGroupData(groupId) {
+    async function fetchActiveGroupData(groupId, { silent = false } = {}) {
       const monthQuery = state.monthFilter
         ? `?month=${encodeURIComponent(state.monthFilter)}`
         : "";
 
       const [members, expenses, summary, balances, settlements, history] = await Promise.all([
-        apiFetch(`/groups/${groupId}/members`),
-        apiFetch(`/groups/${groupId}/expenses${monthQuery}`),
-        apiFetch(`/groups/${groupId}/summary${monthQuery}`),
-        apiFetch(`/groups/${groupId}/balances`),
-        apiFetch(`/groups/${groupId}/settlements`),
-        apiFetch(`/groups/${groupId}/settlements/history`),
+        apiFetch(`/groups/${groupId}/members`, { silent }),
+        apiFetch(`/groups/${groupId}/expenses${monthQuery}`, { silent }),
+        apiFetch(`/groups/${groupId}/summary${monthQuery}`, { silent }),
+        apiFetch(`/groups/${groupId}/balances`, { silent }),
+        apiFetch(`/groups/${groupId}/settlements`, { silent }),
+        apiFetch(`/groups/${groupId}/settlements/history`, { silent }),
       ]);
 
+      if (state.activeGroupId !== groupId || !state.token) return false;
       state.members = members || [];
       state.expenses = expenses || [];
       state.summary = summary || null;
       state.balances = balances || [];
       state.settlements = settlements || [];
       state.history = history || [];
+      return true;
     }
 
     async function loadActiveGroupData() {
@@ -1516,12 +1519,143 @@
         return;
       }
 
-      await fetchActiveGroupData(group.id);
-      renderActiveGroupShell();
+      const applied = await fetchActiveGroupData(group.id);
+      if (applied) {
+        renderActiveGroupShell();
+      }
     }
 
     async function refreshAllAfterMutation() {
       await Promise.all([loadActiveGroupData(), loadNotifications()]);
+      lastSyncFingerprint = null;
+      lastSyncGroupCount = state.groups.length;
+      if (!document.hidden && !isAnyModalOpen()) {
+        checkForUpdates({ seedOnly: true });
+      }
+    }
+
+    /* Live Auto-Refresh Polling */
+    const SYNC_INTERVAL_MS = 10000;
+    let syncIntervalId = null;
+    let syncInFlight = false;
+    let lastSyncFingerprint = null;
+    let lastSyncGroupCount = null;
+
+    function isAnyModalOpen() {
+      return Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+    }
+
+    function buildSyncFingerprint(syncData, groupId) {
+      return JSON.stringify({
+        group_id: groupId,
+        unread_count: syncData.unread_count,
+        latest_notification_id: syncData.latest_notification_id,
+        group_count: syncData.group_count,
+        group_signature: syncData.group_signature,
+      });
+    }
+
+    function stopSyncPolling() {
+      if (syncIntervalId !== null) {
+        clearInterval(syncIntervalId);
+        syncIntervalId = null;
+      }
+      syncInFlight = false;
+      lastSyncFingerprint = null;
+      lastSyncGroupCount = null;
+    }
+
+    function startSyncPolling() {
+      stopSyncPolling();
+      if (!state.token || !state.username) return;
+      lastSyncGroupCount = state.groups.length;
+      syncIntervalId = setInterval(() => {
+        checkForUpdates();
+      }, SYNC_INTERVAL_MS);
+      if (!document.hidden && !isAnyModalOpen()) {
+        checkForUpdates({ seedOnly: true });
+      }
+    }
+
+    async function checkForUpdates({ seedOnly = false } = {}) {
+      if (!state.token || !state.username || document.hidden || syncInFlight || isAnyModalOpen()) {
+        return;
+      }
+
+      const activeGroup = getActiveGroup();
+      const requestedGroupId = activeGroup ? activeGroup.id : null;
+      const syncPath = requestedGroupId !== null
+        ? `/sync-state?group_id=${encodeURIComponent(requestedGroupId)}`
+        : "/sync-state";
+
+      syncInFlight = true;
+      try {
+        const syncData = await apiFetch(syncPath, { silent: true });
+        if (!syncData || !state.token) return;
+
+        const currentGroup = getActiveGroup();
+        const currentGroupId = currentGroup ? currentGroup.id : null;
+        if (currentGroupId !== requestedGroupId) return;
+
+        const nextFingerprint = buildSyncFingerprint(syncData, requestedGroupId);
+        if (seedOnly || lastSyncFingerprint === null) {
+          lastSyncFingerprint = nextFingerprint;
+          lastSyncGroupCount = syncData.group_count;
+          return;
+        }
+        if (nextFingerprint === lastSyncFingerprint) {
+          return;
+        }
+
+        const groupCountChanged =
+          (lastSyncGroupCount !== null && syncData.group_count !== lastSyncGroupCount) ||
+          syncData.group_count !== state.groups.length;
+
+        const refreshTasks = [loadNotifications({ silent: true })];
+        if (groupCountChanged) {
+          refreshTasks.push(loadGroups({ silent: true }));
+        }
+        if (requestedGroupId !== null) {
+          refreshTasks.push(fetchActiveGroupData(requestedGroupId, { silent: true }));
+        }
+
+        const prevScrollX = window.scrollX;
+        const prevScrollY = window.scrollY;
+        await Promise.all(refreshTasks);
+
+        if (!state.token) return;
+
+        if (groupCountChanged) {
+          const stillExists = state.groups.some((g) => g.id === state.activeGroupId);
+          if (!stillExists) {
+            state.activeGroupId = state.groups.length > 0 ? state.groups[0].id : null;
+            renderGroups();
+            if (state.activeGroupId !== null) {
+              const applied = await fetchActiveGroupData(state.activeGroupId, { silent: true });
+              if (applied) renderActiveGroupShell();
+              lastSyncFingerprint = null;
+              lastSyncGroupCount = state.groups.length;
+              window.scrollTo(prevScrollX, prevScrollY);
+              return;
+            }
+            renderActiveGroupShell();
+          } else {
+            renderGroups();
+          }
+        }
+
+        if (requestedGroupId !== null && state.activeGroupId === requestedGroupId) {
+          renderActiveGroupShell();
+        }
+
+        lastSyncFingerprint = nextFingerprint;
+        lastSyncGroupCount = syncData.group_count;
+        window.scrollTo(prevScrollX, prevScrollY);
+      } catch {
+        // Silent background poll; 401 is handled inside apiFetch.
+      } finally {
+        syncInFlight = false;
+      }
     }
 
     /* Rendering */
@@ -1553,6 +1687,7 @@
       $("mark-all-read-btn").disabled = unreadCount === 0;
 
       const listEl = $("notif-list");
+      const prevNotifScroll = listEl.scrollTop;
       if (state.notifications.length === 0) {
         listEl.innerHTML = `<div class="notif-empty">No notifications yet.</div>`;
         return;
@@ -1567,6 +1702,7 @@
           </div>`;
         })
         .join("");
+      listEl.scrollTop = prevNotifScroll;
     }
 
     function renderActiveGroupShell() {
@@ -1916,6 +2052,7 @@
           renderAppVisibility();
           showToast(state.authMode === "login" ? "Welcome back!" : "Account created!", "success");
           await loadInitialData();
+          startSyncPolling();
         } catch {
           // Toast already shown by apiFetch
         }
@@ -1996,10 +2133,14 @@
       }
       state.activeGroupId = gid;
       state.monthFilter = "";
+      lastSyncFingerprint = null;
       renderGroups();
       closeMobileSidebar();
       try {
         await loadActiveGroupData();
+        if (!document.hidden && !isAnyModalOpen()) {
+          checkForUpdates({ seedOnly: true });
+        }
       } catch {
         // Handled by apiFetch
       }
@@ -2038,6 +2179,11 @@
           await Promise.all([loadGroups(), fetchActiveGroupData(res.id)]);
           renderGroups();
           renderActiveGroupShell();
+          lastSyncFingerprint = null;
+          lastSyncGroupCount = state.groups.length;
+          if (!document.hidden && !isAnyModalOpen()) {
+            checkForUpdates({ seedOnly: true });
+          }
           showToast(`Group "${res.name}" created.`, "success");
         } catch {
           // Handled by apiFetch
@@ -2063,6 +2209,11 @@
           await Promise.all([loadGroups(), fetchActiveGroupData(res.group_id)]);
           renderGroups();
           renderActiveGroupShell();
+          lastSyncFingerprint = null;
+          lastSyncGroupCount = state.groups.length;
+          if (!document.hidden && !isAnyModalOpen()) {
+            checkForUpdates({ seedOnly: true });
+          }
           showToast(`Joined "${res.name}".`, "success");
         } catch {
           // Handled by apiFetch (shows readable 401/409/429 toast without logging out)
@@ -2308,6 +2459,12 @@
       }
     });
 
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        checkForUpdates();
+      }
+    });
+
     /* Boot */
     (async function init() {
       setAuthMode("login");
@@ -2315,6 +2472,7 @@
       if (state.token && state.username) {
         try {
           await loadInitialData();
+          startSyncPolling();
         } catch {
           // 401 handler clears session and shows login screen
         }

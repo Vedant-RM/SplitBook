@@ -1353,3 +1353,90 @@ def mark_notification_read(
         conn.close()
 
     return {"id": notification_id, "is_read": 1}
+
+
+# Lightweight sync fingerprint for live auto-refresh polling.
+# Returns notification counters, group count, and (when group_id is provided and the caller
+# belongs to it) a compact signature covering expenses, splits, settlements, and members so
+# additions, deletions, joins, and edits (via replaced splits/totals/timestamps) all trigger a refresh.
+@app.get("/sync-state")
+def get_sync_state(
+    group_id: int | None = None,
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = current_user["id"]
+    conn = database.get_connection()
+    try:
+        if group_id is None:
+            user_stats = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0) AS unread_count,
+                    (SELECT COALESCE(MAX(id), 0) FROM notifications WHERE user_id = ?) AS latest_notification_id,
+                    (SELECT COUNT(*) FROM members WHERE user_id = ?) AS group_count,
+                    0 AS is_member
+                """,
+                (user_id, user_id, user_id),
+            ).fetchone()
+        else:
+            user_stats = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0) AS unread_count,
+                    (SELECT COALESCE(MAX(id), 0) FROM notifications WHERE user_id = ?) AS latest_notification_id,
+                    (SELECT COUNT(*) FROM members WHERE user_id = ?) AS group_count,
+                    (SELECT COUNT(*) FROM members WHERE group_id = ? AND user_id = ?) AS is_member
+                """,
+                (user_id, user_id, user_id, group_id, user_id),
+            ).fetchone()
+
+        group_signature = None
+        if group_id is not None and user_stats["is_member"]:
+            sig = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM expenses WHERE group_id = ?) AS exp_count,
+                    (SELECT COALESCE(MAX(id), 0) FROM expenses WHERE group_id = ?) AS exp_max_id,
+                    (SELECT COALESCE(ROUND(SUM(amount_rupees), 2), 0) FROM expenses WHERE group_id = ?) AS exp_total,
+                    (SELECT COALESCE(MAX(created_at), '') FROM expenses WHERE group_id = ?) AS exp_max_created,
+                    (SELECT COALESCE(SUM(LENGTH(COALESCE(description, ''))), 0) FROM expenses WHERE group_id = ?) AS exp_desc_len,
+                    (SELECT COUNT(*) FROM expense_splits AS es JOIN expenses AS e ON es.expense_id = e.id WHERE e.group_id = ?) AS split_count,
+                    (SELECT COALESCE(MAX(es.id), 0) FROM expense_splits AS es JOIN expenses AS e ON es.expense_id = e.id WHERE e.group_id = ?) AS split_max_id,
+                    (SELECT COALESCE(ROUND(SUM(es.amount_rupees), 2), 0) FROM expense_splits AS es JOIN expenses AS e ON es.expense_id = e.id WHERE e.group_id = ?) AS split_total,
+                    (SELECT COUNT(*) FROM settlements WHERE group_id = ?) AS set_count,
+                    (SELECT COALESCE(MAX(id), 0) FROM settlements WHERE group_id = ?) AS set_max_id,
+                    (SELECT COALESCE(ROUND(SUM(amount_rupees), 2), 0) FROM settlements WHERE group_id = ?) AS set_total,
+                    (SELECT COUNT(*) FROM members WHERE group_id = ?) AS mem_count,
+                    (SELECT COALESCE(MAX(id), 0) FROM members WHERE group_id = ?) AS mem_max_id
+                """,
+                (
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                    group_id,
+                ),
+            ).fetchone()
+            group_signature = (
+                f"e:{sig['exp_count']}:{sig['exp_max_id']}:{float(sig['exp_total']):.2f}:{sig['exp_max_created']}:{sig['exp_desc_len']}"
+                f"|sp:{sig['split_count']}:{sig['split_max_id']}:{float(sig['split_total']):.2f}"
+                f"|s:{sig['set_count']}:{sig['set_max_id']}:{float(sig['set_total']):.2f}"
+                f"|m:{sig['mem_count']}:{sig['mem_max_id']}"
+            )
+    finally:
+        conn.close()
+
+    return {
+        "unread_count": user_stats["unread_count"],
+        "latest_notification_id": user_stats["latest_notification_id"],
+        "group_count": user_stats["group_count"],
+        "group_signature": group_signature,
+    }
