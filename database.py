@@ -2,15 +2,20 @@
 # It uses Turso (libsql) when TURSO_DATABASE_URL is configured and falls back to local SQLite
 # (expenses.db) otherwise, exposing a consistent sqlite3-like interface to the rest of the app.
 
-# Import standard library OS, path, SQLite, threading, and timing utilities.
+# Import standard library OS, path, SQLite, temp directory, threading, and timing utilities.
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 DB_NAME = "expenses.db"
-REPLICA_PATH = Path(__file__).resolve().parent / "splitbook_replica.db"
+REPLICA_PATH = (
+    Path(tempfile.gettempdir()) / "splitbook_replica.db"
+    if os.getenv("VERCEL")
+    else Path(__file__).resolve().parent / "splitbook_replica.db"
+)
 
 _replica_lock = threading.RLock()
 _replica_conn = None
