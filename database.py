@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 # This file handles all setup and connection logic for the database.
 # It uses Turso (libsql) when TURSO_DATABASE_URL is configured and falls back to local SQLite
 # (expenses.db) otherwise, exposing a consistent sqlite3-like interface to the rest of the app.
@@ -158,7 +160,7 @@ class _TursoCursor:
 
 
 class _TursoConnection:
-    def __init__(self, raw_conn, lock: threading.RLock | None = None):
+    def __init__(self, raw_conn, lock=None):
         self._conn = raw_conn
         self._lock = lock
         self._closed = False
