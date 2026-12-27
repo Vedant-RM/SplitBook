@@ -5,6 +5,7 @@
 # Import standard library tools, FastAPI framework components, Pydantic validation helpers,
 # and our local database module so the API routes can handle requests and talk to SQLite.
 import heapq
+import os
 import re
 import sqlite3
 import time
@@ -84,14 +85,16 @@ DUMMY_PASSWORD_HASH = auth.hash_password("dummy-password-for-timing")
 # Runs startup logic when the server boots and handles teardown when it shuts down.
 # Calling init_db() before yield ensures the required tables exist before any request is handled,
 # and running cleanup_inactive_users purges accounts idle for over 365 days on startup.
+# Skipped on Vercel where the Turso schema is already initialized to avoid cold-start overhead.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    database.init_db()
-    conn = database.get_connection()
-    try:
-        auth.cleanup_inactive_users(conn)
-    finally:
-        conn.close()
+    if not os.getenv("VERCEL"):
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            auth.cleanup_inactive_users(conn)
+        finally:
+            conn.close()
     yield
 
 

@@ -1356,6 +1356,8 @@
       return `Request failed (${status})`;
     }
 
+    let sessionExpiredHandled = false;
+
     async function apiFetch(path, options = {}) {
       const { skipAuthRedirect = false, headers: customHeaders = {}, ...fetchOpts } = options;
       const headers = { ...customHeaders };
@@ -1388,7 +1390,10 @@
 
       if (!response.ok) {
         if (response.status === 401 && !skipAuthRedirect) {
-          clearSession("Your session expired or was revoked. Please log in again.");
+          if (!sessionExpiredHandled) {
+            sessionExpiredHandled = true;
+            clearSession("Your session expired or was revoked. Please log in again.");
+          }
           throw new Error("Unauthorized");
         }
         const message = extractApiError(data, response.status, response.headers);
@@ -1902,6 +1907,7 @@
             body: JSON.stringify({ username, password }),
             skipAuthRedirect: true,
           });
+          sessionExpiredHandled = false;
           state.token = res.token;
           state.username = res.username;
           localStorage.setItem(STORAGE_TOKEN_KEY, state.token);

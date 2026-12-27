@@ -4,20 +4,15 @@ from __future__ import annotations
 # It uses Turso (libsql) when TURSO_DATABASE_URL is configured and falls back to local SQLite
 # (expenses.db) otherwise, exposing a consistent sqlite3-like interface to the rest of the app.
 
-# Import standard library OS, path, SQLite, temp directory, threading, and timing utilities.
+# Import standard library OS, path, SQLite, threading, and timing utilities.
 import os
 import sqlite3
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 DB_NAME = "expenses.db"
-REPLICA_PATH = (
-    Path(tempfile.gettempdir()) / "splitbook_replica.db"
-    if os.getenv("VERCEL")
-    else Path(__file__).resolve().parent / "splitbook_replica.db"
-)
+REPLICA_PATH = Path(__file__).resolve().parent / "splitbook_replica.db"
 
 _replica_lock = threading.RLock()
 _replica_conn = None
@@ -225,9 +220,12 @@ class _TursoConnection:
 
 
 # Returns a database connection for the current operation.
-# When TURSO_DATABASE_URL is set, reuses a single local Turso Embedded Replica connection guarded by
-# an RLock (acquired here, released on close()/__exit__) so FastAPI's threadpool never hits lock
-# errors or mixes transactions, and PRAGMA foreign_keys = ON only runs once on connection startup.
+# When TURSO_DATABASE_URL is set:
+#   - On Vercel (os.getenv("VERCEL") set), connects directly to Turso per request with no local
+#     replica file so every serverless container immediately sees writes from other containers.
+#   - Locally, reuses a single Turso Embedded Replica (splitbook_replica.db) guarded by an RLock
+#     (acquired here, released on close()/__exit__) so FastAPI's threadpool never hits lock errors
+#     or mixes transactions, and PRAGMA foreign_keys = ON only runs once on connection startup.
 # Otherwise falls back to a fresh local SQLite connection (expenses.db).
 def get_connection():
     global _replica_conn, _replica_config
@@ -238,6 +236,22 @@ def get_connection():
             raise RuntimeError(
                 "TURSO_AUTH_TOKEN environment variable must be set when TURSO_DATABASE_URL is configured."
             )
+        if os.getenv("VERCEL"):
+            import libsql
+
+            raw_conn = libsql.connect(turso_url, auth_token=turso_token)
+            conn = _TursoConnection(raw_conn)
+            try:
+                cursor = conn.execute("PRAGMA foreign_keys = ON;")
+                cursor.close()
+            except BaseException:
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+                raise
+            return conn
+
         config = (str(REPLICA_PATH), turso_url, turso_token)
         _replica_lock.acquire()
         try:
@@ -283,9 +297,9 @@ def get_connection():
 
 
 # Pulls the latest state from Turso into the local embedded replica.
-# No-op when running in local SQLite fallback mode.
+# No-op on Vercel (direct remote connections) and in local SQLite fallback mode.
 def sync_replica() -> None:
-    if not os.getenv("TURSO_DATABASE_URL", "").strip():
+    if os.getenv("VERCEL") or not os.getenv("TURSO_DATABASE_URL", "").strip():
         return
     conn = get_connection()
     try:
@@ -295,13 +309,13 @@ def sync_replica() -> None:
 
 
 # Creates all database tables if they do not already exist and commits the schema.
-# Syncs the embedded replica once first so fresh deployments pull the latest Turso state before DDL.
-# Runs each DDL statement via conn.execute(...) instead of executescript(...) so initialization
-# works reliably on both local SQLite and Turso (libsql) connections.
+# Syncs the embedded replica once first (outside Vercel) so fresh deployments pull the latest
+# Turso state before DDL. Runs each DDL statement via conn.execute(...) instead of
+# executescript(...) so initialization works reliably on both local SQLite and Turso connections.
 def init_db():
     conn = get_connection()
     try:
-        if hasattr(conn, "sync"):
+        if not os.getenv("VERCEL") and hasattr(conn, "sync"):
             conn.sync()
 
         # Stores user accounts; username is UNIQUE COLLATE NOCASE to prevent duplicates differing only by case,
