@@ -10,6 +10,7 @@ import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Literal, Optional
 
@@ -23,8 +24,9 @@ import auth
 import database
 
 # Lightweight in-memory sliding-window rate limiter keyed by (client_ip, bucket).
-# A sliding window prevents burst spikes at fixed-window boundaries, and time.monotonic() avoids
-# wall-clock jumps (e.g. NTP adjustments) that could prematurely expire or extend rate limits.
+# Uses X-Forwarded-For (first hop) behind reverse proxies like Render so users don't share one bucket.
+# A sliding window prevents burst spikes at fixed-window boundaries, time.monotonic() avoids clock
+# jumps, and pruning empty/stale buckets keeps memory bounded over long uptimes.
 _rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
 
@@ -34,18 +36,42 @@ def check_rate_limit(
     max_requests: int,
     window_seconds: int = 60,
 ) -> None:
-    client_ip = request.client.host if request.client else "unknown"
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    client_ip = forwarded_for.split(",", 1)[0].strip() or (
+        request.client.host if request.client else "unknown"
+    )
     now = time.monotonic()
     cutoff = now - window_seconds
-    timestamps = _rate_limit_buckets[(client_ip, bucket)]
-    while timestamps and timestamps[0] <= cutoff:
-        timestamps.popleft()
-    if len(timestamps) >= max_requests:
+
+    if len(_rate_limit_buckets) > 500:
+        stale_keys = []
+        for k, q in _rate_limit_buckets.items():
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if not q:
+                stale_keys.append(k)
+        for k in stale_keys:
+            del _rate_limit_buckets[k]
+
+    key = (client_ip, bucket)
+    timestamps = _rate_limit_buckets.get(key)
+    if timestamps is not None:
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        if not timestamps:
+            del _rate_limit_buckets[key]
+            timestamps = None
+
+    if timestamps is not None and len(timestamps) >= max_requests:
         raise HTTPException(
             status_code=429,
             detail="Too many requests. Please try again later.",
             headers={"Retry-After": str(window_seconds)},
         )
+
+    if timestamps is None:
+        timestamps = deque()
+        _rate_limit_buckets[key] = timestamps
     timestamps.append(now)
 
 
@@ -179,8 +205,9 @@ security = HTTPBearer()
 
 # Shared auth dependency passed into protected routes via Depends(get_current_user).
 # Running this check in one reusable function verifies the token, confirms the user still exists
-# (catching accounts purged after 365 days), checks token_version to reject revoked tokens without
-# storing a growing blocklist table, refreshes last_active_at, and hands the route the user dict.
+# (catching accounts purged after 365 days), and checks token_version to reject revoked tokens.
+# last_active_at is refreshed at most once per UTC day (not on every request) so concurrent GET calls
+# stay pure reads and don't contend for Turso/SQLite write locks (since cleanup only checks 365 days).
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
     payload = auth.verify_token(credentials.credentials)
     if payload is None:
@@ -193,7 +220,7 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     conn = database.get_connection()
     try:
         user = conn.execute(
-            "SELECT id, username, token_version FROM users WHERE id = ?",
+            "SELECT id, username, token_version, last_active_at FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
         if user is None:
@@ -207,11 +234,21 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
                 detail="Token has been revoked",
             )
 
-        conn.execute(
-            "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (user_id,),
-        )
-        conn.commit()
+        last_active_at = user["last_active_at"]
+        today_utc = datetime.now(timezone.utc).date().isoformat()
+        if last_active_at is None or str(last_active_at)[:10] != today_utc:
+            try:
+                conn.execute(
+                    "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (user_id,),
+                )
+                conn.commit()
+            except Exception as exc:
+                if database.is_transient_busy_error(exc):
+                    conn.rollback()
+                else:
+                    raise
+
         return {"id": user["id"], "username": user["username"]}
     finally:
         conn.close()
@@ -546,7 +583,12 @@ def create_expense(
 ):
     conn = database.get_connection()
     try:
-        require_group_member(conn, group_id, current_user["id"])
+        your_member_id = require_group_member(conn, group_id, current_user["id"])
+        if expense.paid_by != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only add expenses that you paid for",
+            )
         split_rows = validate_and_build_expense_splits(conn, group_id, expense)
 
         # Insert the expense and all of its split rows in a single transaction, committing once.
@@ -606,6 +648,11 @@ def update_expense(
             raise HTTPException(
                 status_code=403,
                 detail="Only the member who paid for this expense can edit it",
+            )
+        if expense.paid_by != your_member_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You cannot reassign an expense to another member",
             )
 
         split_rows = validate_and_build_expense_splits(conn, group_id, expense)
@@ -1209,12 +1256,8 @@ def delete_settlement(
                 detail="Only the member who recorded this settlement can undo it",
             )
 
-        # Notify the receiver by default; if the receiver themselves deletes it, notify the sender instead.
-        notify_user_id = (
-            existing["from_user_id"]
-            if current_user["id"] == existing["to_user_id"]
-            else existing["to_user_id"]
-        )
+        # Notify the receiver that the sender undid their recorded settlement.
+        notify_user_id = existing["to_user_id"]
         message = (
             f"{current_user['username']} removed a "
             f"₹{existing['amount_rupees']:.2f} settlement in {existing['group_name']}."

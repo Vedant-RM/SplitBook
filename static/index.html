@@ -1482,24 +1482,18 @@
       renderNotifications();
     }
 
-    async function loadActiveGroupData() {
-      const group = getActiveGroup();
-      if (!group) {
-        renderActiveGroupShell();
-        return;
-      }
-
+    async function fetchActiveGroupData(groupId) {
       const monthQuery = state.monthFilter
         ? `?month=${encodeURIComponent(state.monthFilter)}`
         : "";
 
       const [members, expenses, summary, balances, settlements, history] = await Promise.all([
-        apiFetch(`/groups/${group.id}/members`),
-        apiFetch(`/groups/${group.id}/expenses${monthQuery}`),
-        apiFetch(`/groups/${group.id}/summary${monthQuery}`),
-        apiFetch(`/groups/${group.id}/balances`),
-        apiFetch(`/groups/${group.id}/settlements`),
-        apiFetch(`/groups/${group.id}/settlements/history`),
+        apiFetch(`/groups/${groupId}/members`),
+        apiFetch(`/groups/${groupId}/expenses${monthQuery}`),
+        apiFetch(`/groups/${groupId}/summary${monthQuery}`),
+        apiFetch(`/groups/${groupId}/balances`),
+        apiFetch(`/groups/${groupId}/settlements`),
+        apiFetch(`/groups/${groupId}/settlements/history`),
       ]);
 
       state.members = members || [];
@@ -1508,7 +1502,16 @@
       state.balances = balances || [];
       state.settlements = settlements || [];
       state.history = history || [];
+    }
 
+    async function loadActiveGroupData() {
+      const group = getActiveGroup();
+      if (!group) {
+        renderActiveGroupShell();
+        return;
+      }
+
+      await fetchActiveGroupData(group.id);
       renderActiveGroupShell();
     }
 
@@ -1692,7 +1695,9 @@
 
           let actionHtml = `<span class="badge badge-neutral">Between members</span>`;
           if (isPayer) {
-            actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-settle-index="${idx}">Settle Up</button>`;
+            const fullAmount = Number(tr.amount_rupees).toFixed(2);
+            actionHtml = `<input type="number" class="split-exact-input settle-amount-input" data-settle-input="${idx}" step="0.01" min="0.01" max="${fullAmount}" value="${fullAmount}" aria-label="Settlement amount in rupees" style="width:108px !important;">
+              <button type="button" class="btn btn-primary btn-sm" data-settle-index="${idx}">Settle Up</button>`;
           } else if (isReceiver) {
             actionHtml = `<span class="badge badge-awaiting">Awaiting payment</span>`;
           }
@@ -1704,9 +1709,9 @@
                 <span class="text-muted">→</span>
                 ${escapeHtml(tr.to_member_name)}${isReceiver ? " (You)" : ""}
               </div>
-              <div class="list-row-meta">Suggested transfer</div>
+              <div class="list-row-meta">${isPayer ? "Enter full or partial repayment" : "Suggested transfer"}</div>
             </div>
-            <div class="list-row-right" style="flex-direction:row;align-items:center;gap:10px;">
+            <div class="list-row-right" style="flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
               <div class="row-amount money ${isPayer ? "text-neg" : isReceiver ? "text-pos" : ""}">${formatRupees(tr.amount_rupees)}</div>
               ${actionHtml}
             </div>
@@ -1781,11 +1786,11 @@
       $("exp-amount").value = expenseToEdit ? Number(expenseToEdit.amount_rupees).toFixed(2) : "";
 
       const paidBySelect = $("exp-paid-by");
-      paidBySelect.innerHTML = state.members
-        .map((m) => `<option value="${m.id}">${escapeHtml(m.name)}${m.id === group.your_member_id ? " (You)" : ""}</option>`)
-        .join("");
-      paidBySelect.value = String(expenseToEdit ? expenseToEdit.paid_by : group.your_member_id);
-      paidBySelect.disabled = Boolean(expenseToEdit);
+      const currentMember = state.members.find((m) => m.id === group.your_member_id);
+      const yourLabel = currentMember ? `You (${currentMember.name})` : `You (${state.username})`;
+      paidBySelect.innerHTML = `<option value="${group.your_member_id}">${escapeHtml(yourLabel)}</option>`;
+      paidBySelect.value = String(group.your_member_id);
+      paidBySelect.disabled = true;
 
       const existingSplitMap = new Map();
       if (expenseToEdit && Array.isArray(expenseToEdit.splits)) {
@@ -2024,9 +2029,9 @@
           closeMobileSidebar();
           state.activeGroupId = res.id;
           state.monthFilter = "";
-          await loadGroups();
+          await Promise.all([loadGroups(), fetchActiveGroupData(res.id)]);
           renderGroups();
-          await loadActiveGroupData();
+          renderActiveGroupShell();
           showToast(`Group "${res.name}" created.`, "success");
         } catch {
           // Handled by apiFetch
@@ -2049,9 +2054,9 @@
           closeMobileSidebar();
           state.activeGroupId = res.group_id;
           state.monthFilter = "";
-          await loadGroups();
+          await Promise.all([loadGroups(), fetchActiveGroupData(res.group_id)]);
           renderGroups();
-          await loadActiveGroupData();
+          renderActiveGroupShell();
           showToast(`Joined "${res.name}".`, "success");
         } catch {
           // Handled by apiFetch (shows readable 401/409/429 toast without logging out)
@@ -2101,7 +2106,7 @@
       const description = $("exp-desc").value.trim();
       const amountVal = Number($("exp-amount").value);
       const amountPaise = toPaise(amountVal);
-      const paid_by = Number($("exp-paid-by").value);
+      const paid_by = group.your_member_id;
 
       if (!description) {
         showToast("Please enter a description.", "error");
@@ -2206,16 +2211,39 @@
       }
     });
 
-    /* Settle Up */
+    /* Settle Up (supports full and partial repayments) */
     $("settlements-list").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-settle-index]");
       if (!btn) return;
       const group = getActiveGroup();
       if (!group) return;
-      const tr = state.settlements[Number(btn.dataset.settleIndex)];
+      const idx = Number(btn.dataset.settleIndex);
+      const tr = state.settlements[idx];
       if (!tr || tr.from_member_id !== group.your_member_id) return;
 
-      if (!window.confirm(`Record payment of ${formatRupees(tr.amount_rupees)} to ${tr.to_member_name}?`)) return;
+      const inputEl = document.querySelector(`[data-settle-input="${idx}"]`);
+      const rawStr = inputEl ? inputEl.value.trim() : String(tr.amount_rupees);
+      const rawVal = Number(rawStr);
+      const enteredPaise = toPaise(rawVal);
+      const maxTransferPaise = toPaise(tr.amount_rupees);
+
+      if (!rawStr || !Number.isFinite(rawVal) || enteredPaise <= 0) {
+        showToast("Enter a settlement amount greater than ₹0.00.", "error");
+        if (inputEl) inputEl.focus();
+        return;
+      }
+      if (enteredPaise > maxTransferPaise) {
+        showToast(`Amount cannot exceed the owed ${formatPaise(maxTransferPaise)}.`, "error");
+        if (inputEl) inputEl.focus();
+        return;
+      }
+
+      const settledAmount = Number((enteredPaise / 100).toFixed(2));
+      const isPartial = enteredPaise < maxTransferPaise;
+      const promptLabel = isPartial
+        ? `Record partial payment of ${formatPaise(enteredPaise)} (of ${formatPaise(maxTransferPaise)}) to ${tr.to_member_name}?`
+        : `Record payment of ${formatPaise(enteredPaise)} to ${tr.to_member_name}?`;
+      if (!window.confirm(promptLabel)) return;
 
       await withButtonBusy(btn, "Recording...", async () => {
         try {
@@ -2224,10 +2252,10 @@
             body: JSON.stringify({
               from_member_id: tr.from_member_id,
               to_member_id: tr.to_member_id,
-              amount_rupees: tr.amount_rupees,
+              amount_rupees: settledAmount,
             }),
           });
-          showToast(`Recorded ${formatRupees(tr.amount_rupees)} payment to ${tr.to_member_name}.`, "success");
+          showToast(`Recorded ${formatPaise(enteredPaise)} payment to ${tr.to_member_name}.`, "success");
           await refreshAllAfterMutation();
         } catch {
           // Handled by apiFetch

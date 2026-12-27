@@ -169,8 +169,15 @@ def verify_token(token: str) -> dict | None:
     return payload
 
 
-# Removes user accounts that have been inactive for more than 365 days and commits the change.
-# SQLite's datetime('now', '-365 days') matches the UTC format written by CURRENT_TIMESTAMP.
+# Removes user accounts that have been inactive for more than 365 days and have no group memberships.
+# Preserving users who belong to any group avoids FOREIGN KEY constraint failed crashes on expenses,
+# splits, and settlements referencing members(id) and protects existing group balance histories.
 def cleanup_inactive_users(conn):
-    conn.execute("DELETE FROM users WHERE last_active_at < datetime('now', '-365 days')")
+    conn.execute(
+        """
+        DELETE FROM users
+        WHERE last_active_at < datetime('now', '-365 days')
+          AND id NOT IN (SELECT user_id FROM members)
+        """
+    )
     conn.commit()
